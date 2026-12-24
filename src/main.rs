@@ -1,5 +1,4 @@
 mod chrome;
-mod draw;
 mod engine;
 mod icons;
 mod recent;
@@ -9,6 +8,9 @@ mod worker;
 mod x;
 
 use chrome::{tr, Chrome, Cmd, Hit, Part, ScrollBar, State, BAR};
+use ruztpi_dialog::MessageBox;
+use ruztpi_ui::State as _;
+use ruztpi_ui::draw;
 use draw::{Canvas, Fonts, Rect, DARK, FACE, LIGHT, LINE_H};
 use engine::{Bitmap, Error, PageSize};
 use ruztpi_dialog::{FileDialog, Outcome};
@@ -44,8 +46,6 @@ const LINE: i32 = 32;
 const CACHE_PIXELS: usize = 8_000_000;
 /// Pages whose text one search job reads.
 const SEARCH_PAGES: usize = 8;
-const ABOUT: (i32, i32) = (340, 150);
-const ABOUT_OK: Rect = Rect { x: 130, y: 114, w: 80, h: 24 };
 const PROMPT: (i32, i32) = (340, 112);
 const PROMPT_FIELD: Rect = Rect { x: 12, y: 34, w: 316, h: 22 };
 const PROMPT_OK: Rect = Rect { x: 80, y: 76, w: 80, h: 24 };
@@ -145,7 +145,7 @@ enum Dialog {
     Open(Box<FileDialog>),
     Prompt(Prompt),
     /// Whether the OK button is held down.
-    About(bool),
+    About(Box<MessageBox>),
 }
 
 /// What the pointer drags or holds in the workspace.
@@ -203,7 +203,7 @@ impl App {
             (x.screen.1 - DESKTOP.1).clamp(x::MIN_H, 1000),
         );
         let main = x.window(size.0, size.1, "Ruztpi PDF", &icons::app_icon(), None)?;
-        let chrome = Chrome::new(&mut fonts);
+        let chrome = Chrome::new(&chrome::LAYOUT, &mut fonts);
         let mut app = App {
             x, fonts, main, chrome,
             worker: Worker::start(),
@@ -552,7 +552,15 @@ impl App {
             Cmd::RotateLeft => self.rotate(270),
             Cmd::RotateRight => self.rotate(90),
             Cmd::About => {
-                self.show_dialog(Dialog::About(false), ABOUT, tr("Tentang rpdf", "About rpdf"))?;
+                let lines = [
+                    "Ruztpi PDF",
+                    concat!("rpdf ", env!("CARGO_PKG_VERSION")),
+                    tr("Halaman digambar oleh MuPDF (mutool)", "Pages are drawn by MuPDF (mutool)"),
+                    tr("Lisensi MIT", "MIT license"),
+                ];
+                let about = MessageBox::about(tr("Tentang rpdf", "About rpdf"), &lines, &icons::app_icon());
+                let size = about.size();
+                self.show_dialog(Dialog::About(Box::new(about)), size, tr("Tentang rpdf", "About rpdf"))?;
             }
         }
         Ok(())
@@ -765,7 +773,7 @@ impl App {
                     _ => p.text.extend(typed(symbol).filter(|_| p.text.len() < 200)),
                 }
             }
-            (Event::KeyPress(_), Dialog::About(_)) if matches!(symbol, 0xff0d | 0xff1b | 0x20) => {
+            (Event::KeyPress(_), Dialog::About(b)) if b.key(symbol).is_some() => {
                 outcome = Outcome::Cancel;
             }
             (Event::ButtonPress(e), Dialog::Open(d)) => match e.detail {
@@ -780,8 +788,8 @@ impl App {
                 let (x, y) = (e.event_x.into(), e.event_y.into());
                 p.held = [PROMPT_OK, PROMPT_CANCEL].into_iter().find(|r| r.contains(x, y));
             }
-            (Event::ButtonPress(e), Dialog::About(held)) => {
-                *held = e.detail == 1 && ABOUT_OK.contains(e.event_x.into(), e.event_y.into());
+            (Event::ButtonPress(e), Dialog::About(b)) if e.detail == 1 => {
+                b.press(e.event_x.into(), e.event_y.into());
             }
             (Event::MotionNotify(e), Dialog::Open(d)) => d.motion(e.event_x.into(), e.event_y.into()),
             (Event::ButtonRelease(e), dialog) if e.detail == 1 => {
@@ -794,8 +802,8 @@ impl App {
                         Some(_) => outcome = Outcome::Cancel,
                         None => {}
                     },
-                    Dialog::About(held) => {
-                        if std::mem::take(held) && ABOUT_OK.contains(x, y) {
+                    Dialog::About(b) => {
+                        if b.release(x, y).is_some() {
                             outcome = Outcome::Cancel;
                         }
                     }
@@ -1077,7 +1085,7 @@ impl App {
             status[2] = format!("{:.0}%", view::percent(g.dpi));
             status[3] = format!("{} / {}", doc.page + 1, doc.sizes.len());
         }
-        self.chrome.draw(c, &mut self.fonts, &state, status.each_ref().map(String::as_str));
+        self.chrome.draw(c, &mut self.fonts, &state, &status.each_ref().map(String::as_str));
     }
 
     fn draw_dialog(&mut self) {
@@ -1107,25 +1115,7 @@ impl App {
                 draw::button(c, f, PROMPT_OK, "OK", p.held == Some(PROMPT_OK));
                 draw::button(c, f, PROMPT_CANCEL, tr("Batal", "Cancel"), p.held == Some(PROMPT_CANCEL));
             }
-            Dialog::About(held) => {
-                c.fill(Rect::new(0, 0, c.w, c.h), FACE);
-                for (i, &px) in icons::app_icon()[260..].iter().enumerate() {
-                    if px >> 24 > 127 {
-                        c.set(20 + i as i32 % 32, 18 + i as i32 / 32, px & 0xffffff);
-                    }
-                }
-                let version = concat!("rpdf ", env!("CARGO_PKG_VERSION"));
-                for (i, line) in [
-                    "Ruztpi PDF",
-                    version,
-                    tr("Halaman digambar oleh MuPDF (mutool)", "Pages are drawn by MuPDF (mutool)"),
-                    tr("Lisensi MIT", "MIT license"),
-                ].iter().enumerate() {
-                    f.text(c, 68, 18 + i as i32 * 18, line, DARK);
-                }
-                c.rule(10, 100, c.w - 20);
-                draw::button(c, f, ABOUT_OK, "OK", *held);
-            }
+            Dialog::About(b) => c.px.copy_from_slice(b.render()),
         }
     }
 
