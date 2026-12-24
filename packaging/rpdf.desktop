@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Ruztpi PDF
+GenericName=Pembaca PDF
+GenericName[en]=PDF Reader
+Comment=Membaca dokumen PDF
+Comment[en]=Read PDF documents
+Exec=rpdf %f
+Icon=ruztpi-pdf
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;

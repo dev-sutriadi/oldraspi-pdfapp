@@ -1,0 +1,49 @@
+name: build
+on:
+  push:
+    branches: [main, claude/project-thread-09bag6]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gcc-arm-linux-gnueabihf qemu-user
+      - run: rustup target add arm-unknown-linux-musleabihf
+      - name: Uji unit
+        run: cargo test --locked
+      - name: Build ARMv6 (Pi 1)
+        run: sh armv6/build-armv6-musl.sh
+      - name: Periksa arsitektur dan jalankan di emulator ARM1176
+        run: |
+          bin=target/arm-unknown-linux-musleabihf/release/rpdf
+          readelf -A "$bin" | grep -q 'Tag_CPU_arch: v6'
+          qemu-arm -cpu arm1176 "$bin" --version
+      - name: Siapkan berkas rilis
+        run: |
+          mkdir dist
+          cp target/arm-unknown-linux-musleabihf/release/rpdf dist/rpdf-armv6-musl
+          cp packaging/rpdf.desktop dist/
+          cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      # Versi ditentukan Cargo.toml. Rilis dan tag dibuat sekali per versi, hanya dari
+      # cabang utama, dan hanya setelah uji dan build ARMv6 lulus.
+      - name: Rilis versi baru (sekali per versi)
+        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG sudah dirilis"
+          else
+            case "$TAG" in *-*) PRE=--prerelease ;; *) PRE= ;; esac
+            gh release create "$TAG" dist/* $PRE --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          fi
