@@ -2,7 +2,6 @@ mod chrome;
 mod draw;
 mod engine;
 mod icons;
-mod open;
 mod recent;
 mod ruztpi;
 mod view;
@@ -12,7 +11,7 @@ mod x;
 use chrome::{tr, Chrome, Cmd, Hit, Part, ScrollBar, State, BAR};
 use draw::{Canvas, Fonts, Rect, DARK, FACE, LIGHT, LINE_H};
 use engine::{Bitmap, Error, PageSize};
-use open::{OpenDialog, Outcome};
+use ruztpi_dialog::{FileDialog, Outcome};
 use std::{
     collections::HashMap,
     env, fs,
@@ -143,7 +142,7 @@ struct Prompt {
 }
 
 enum Dialog {
-    Open(OpenDialog),
+    Open(Box<FileDialog>),
     Prompt(Prompt),
     /// Whether the OK button is held down.
     About(bool),
@@ -526,8 +525,9 @@ impl App {
                     .map(Path::to_path_buf)
                     .or_else(|| env::var_os("HOME").map(PathBuf::from))
                     .unwrap_or_else(|| PathBuf::from("/"));
-                let dialog = Dialog::Open(OpenDialog::new(dir));
-                self.show_dialog(dialog, (open::W, open::H), tr("Buka", "Open"))?;
+                let files = FileDialog::open(&dir).extensions(&["pdf"]).type_label(tr("Dokumen PDF", "PDF documents"));
+                let dialog = Dialog::Open(Box::new(files));
+                self.show_dialog(dialog, (ruztpi_dialog::WIDTH, ruztpi_dialog::HEIGHT), tr("Buka", "Open"))?;
             }
             Cmd::Previous => self.go(page.saturating_sub(1), false),
             Cmd::Next => self.go(page + 1, false),
@@ -811,7 +811,7 @@ impl App {
         match outcome {
             Outcome::Stay => Ok(()),
             Outcome::Cancel => self.cancel(),
-            Outcome::Open(path) => {
+            Outcome::Accept(path) => {
                 self.close_dialog()?;
                 self.open(&path);
                 Ok(())
@@ -1084,7 +1084,7 @@ impl App {
         let Some((surface, dialog)) = &mut self.dialog else { return };
         let (c, f) = (&mut surface.canvas, &mut self.fonts);
         match dialog {
-            Dialog::Open(d) => d.draw(c, f),
+            Dialog::Open(d) => c.px.copy_from_slice(d.render()),
             Dialog::Prompt(p) => {
                 c.fill(Rect::new(0, 0, c.w, c.h), FACE);
                 let label = match p.ask {
@@ -1104,8 +1104,8 @@ impl App {
                 f.text(c, PROMPT_FIELD.x + 6, PROMPT_FIELD.y + 4, &shown, DARK);
                 let caret = PROMPT_FIELD.x + 6 + f.width(&shown);
                 c.fill(Rect::new(caret, PROMPT_FIELD.y + 4, 1, 14), DARK);
-                open::button(c, f, PROMPT_OK, "OK", p.held == Some(PROMPT_OK));
-                open::button(c, f, PROMPT_CANCEL, tr("Batal", "Cancel"), p.held == Some(PROMPT_CANCEL));
+                draw::button(c, f, PROMPT_OK, "OK", p.held == Some(PROMPT_OK));
+                draw::button(c, f, PROMPT_CANCEL, tr("Batal", "Cancel"), p.held == Some(PROMPT_CANCEL));
             }
             Dialog::About(held) => {
                 c.fill(Rect::new(0, 0, c.w, c.h), FACE);
@@ -1124,7 +1124,7 @@ impl App {
                     f.text(c, 68, 18 + i as i32 * 18, line, DARK);
                 }
                 c.rule(10, 100, c.w - 20);
-                open::button(c, f, ABOUT_OK, "OK", *held);
+                draw::button(c, f, ABOUT_OK, "OK", *held);
             }
         }
     }
