@@ -847,7 +847,9 @@ impl App {
             (Event::Expose(_), _) => surface.expose(),
             (Event::ClientMessage(_), _) => outcome = Outcome::Cancel,
             (Event::KeyPress(e), Dialog::File(d, _)) => {
-                outcome = d.key_with(symbol, ctrl_or_alt(e.state), held(e.state, KeyButMask::SHIFT));
+                let ctrl = ctrl_or_alt(e.state);
+                let typed = if ctrl { symbol } else { self.x.typed_symbol(e) };
+                outcome = d.key_with(typed, ctrl, held(e.state, KeyButMask::SHIFT));
             }
             (Event::KeyPress(e), Dialog::Prompt(p)) => {
                 let ctrl = ctrl_or_alt(e.state);
