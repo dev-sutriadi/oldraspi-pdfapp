@@ -85,6 +85,16 @@ function annotate(number, a) {
         stamp(number, page, note, a);
     }
     note.update();
+    if (a.kind === "text" && a.art) draw(number, note, a);
+}
+
+// Puts a ready drawing over the box, upright on a turned page. It must come after update(),
+// which would otherwise replace it.
+function draw(number, note, a) {
+    var w = a.rect[2] - a.rect[0], h = a.rect[3] - a.rect[1];
+    var matrix = { 0: [1, 0, 0, 1, 0, 0], 90: [0, 1, -1, 0, 0, 0], 180: [-1, 0, 0, -1, 0, 0],
+                   270: [0, -1, 1, 0, 0, 0] }[rotation(number)];
+    note.setAppearance(null, null, matrix, [0, 0, w, h], doc.addObject({}), a.art);
 }
 
 function rotation(number) {

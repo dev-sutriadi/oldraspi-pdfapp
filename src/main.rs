@@ -6,6 +6,7 @@ mod organize;
 mod icons;
 mod recent;
 mod ruztpi;
+mod text;
 mod view;
 mod worker;
 mod x;
@@ -858,7 +859,8 @@ impl App {
                     }
                     0x75 if ctrl => p.text.clear(),
                     _ if ctrl => {}
-                    _ => p.text.extend(typed(symbol).filter(|_| p.text.len() < 200)),
+                    _ if p.text.chars().count() < 200 => p.text.push_str(&typed(self.x.typed_symbol(e))),
+                    _ => {}
                 }
             }
             (Event::KeyPress(_), Dialog::Unsaved(b, _) | Dialog::Info(b)) => replied = b.key(symbol),
@@ -1232,7 +1234,9 @@ impl App {
                     shown.remove(0);
                 }
                 f.text(c, PROMPT_FIELD.x + 6, PROMPT_FIELD.y + 4, &shown, DARK);
-                let caret = PROMPT_FIELD.x + 6 + f.width(&shown);
+                // Right-to-left text ends at its left.
+                let right = shown.chars().find(|c| c.is_alphabetic()).is_some_and(|c| ('\u{590}'..='\u{8ff}').contains(&c));
+                let caret = PROMPT_FIELD.x + 6 + if right { 0 } else { f.width(&shown) };
                 c.fill(Rect::new(caret, PROMPT_FIELD.y + 4, 1, 14), DARK);
                 draw::button(c, f, PROMPT_OK, "OK", p.held == Some(PROMPT_OK));
                 draw::button(c, f, PROMPT_CANCEL, tr("Batal", "Cancel"), p.held == Some(PROMPT_CANCEL));
@@ -1313,14 +1317,13 @@ impl App {
     }
 }
 
-/// The character a key symbol types: Latin-1 symbols equal their character, others carry
-/// it in the low 24 bits.
-fn typed(symbol: u32) -> Option<char> {
-    match symbol {
-        0x20..=0x7e | 0xa0..=0xff => char::from_u32(symbol),
-        0x0100_0100..=0x0110_ffff => char::from_u32(symbol - 0x0100_0000),
-        _ => None,
-    }
+/// What a key symbol types: Latin-1 symbols equal their character, the Arabic, Russian and
+/// Greek ones have a table, and others carry the character in the low 24 bits.
+fn typed(symbol: u32) -> String {
+    ruztpi_bidi::keys::text(symbol).unwrap_or_else(|| match symbol {
+        0x20..=0x7e | 0xa0..=0xff => char::from_u32(symbol).map(String::from).unwrap_or_default(),
+        _ => String::new(),
+    })
 }
 
 /// Copies the part of the page that falls inside the view.

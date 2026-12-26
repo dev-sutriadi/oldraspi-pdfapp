@@ -587,6 +587,7 @@ impl App {
             rect: [0.0; 4],
             points: Vec::new(),
             text: String::new(),
+            art: String::new(),
             path: if kind == Kind::Image { self.picture.clone() } else { PathBuf::new() },
             size: match self.size {
                 Cmd::Small => 10.0,
@@ -610,6 +611,21 @@ impl App {
         let Some(doc) = &self.doc else { return };
         let page = doc.sizes[doc.page];
         let mut note = self.annotation(Kind::Text);
+        if crate::text::needed(&text) {
+            // A box that runs from right to left ends where the page was clicked.
+            let font = crate::text::font();
+            let lay = |room| font.as_deref().and_then(|f| crate::text::draw(f, &text, note.size, room, note.color));
+            let right = lay(page.w).is_some_and(|art| art.right_to_left);
+            let room = if right { at[0] } else { page.w - at[0] };
+            if let Some(art) = lay(room.max(note.size * 4.0)) {
+                let left = if art.right_to_left { (at[0] - art.width).max(0.0) } else { at[0] };
+                note.rect = [left, at[1], left + art.width, at[1] + art.height];
+                note.art = art.ops;
+                note.text = text;
+                self.annotate(note);
+                return;
+            }
+        }
         // The screen font is a little wider than the one in the file, which leaves room.
         let width = self.fonts.width(&text) as f32 * note.size / 12.0 + note.size;
         let room = (page.w - at[0]).max(note.size * 4.0);
