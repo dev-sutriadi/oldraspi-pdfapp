@@ -109,6 +109,7 @@ pub struct X {
     first_key: u8,
     /// Plain and shifted symbol of every key.
     keys: Vec<[u32; 2]>,
+    second: Vec<[u32; 2]>,
 }
 
 impl X {
@@ -131,8 +132,10 @@ impl X {
         conn.close_font(font)?;
         let max_request = conn.maximum_request_bytes().min(1 << 18);
         let mut x = X {
-            conn, root, screen: size, a, gc, format, max_request, busy, cross, first_key: 0, keys: Vec::new(),
+            conn, root, screen: size, a, gc, format, max_request, busy, cross, first_key: 0, keys: Vec::new(), second: Vec::new(),
         };
+        // Without this the server leaves the number of the keyboard layout out of key events.
+        let _ = x11rb::protocol::xkb::ConnectionExt::xkb_use_extension(&x.conn, 1, 0)?.reply();
         x.load_keys()?;
         Ok(x)
     }
@@ -146,7 +149,25 @@ impl X {
             .chunks(usize::from(map.keysyms_per_keycode).max(1))
             .map(|c| [c[0], c.get(1).copied().filter(|&s| s != 0).unwrap_or(c[0])])
             .collect();
+        // A second keyboard layout sits in columns 2 and 3.
+        self.second = map
+            .keysyms
+            .chunks(usize::from(map.keysyms_per_keycode).max(1))
+            .map(|c| [c.get(2).copied().unwrap_or(0), c.get(3).copied().unwrap_or(0)])
+            .collect();
         Ok(())
+    }
+
+    /// The key symbol of a press in the keyboard layout that is active, for typing text.
+    /// [`Self::symbol`] stays on the first layout, so that shortcuts keep their letters.
+    pub fn typed_symbol(&self, e: &KeyPressEvent) -> u32 {
+        let index = usize::from(e.detail.saturating_sub(self.first_key));
+        let [plain, shifted] = self.second.get(index).copied().unwrap_or([0, 0]);
+        if ruztpi_bidi::keys::group(e.state.into()) == 0 || plain == 0 {
+            return self.symbol(e);
+        }
+        let shift = u16::from(e.state) & u16::from(ModMask::SHIFT) != 0;
+        if shift && shifted != 0 { shifted } else { plain }
     }
 
     /// Key symbol of a key press. Keypad keys become their ordinary counterparts.

@@ -26,6 +26,8 @@ pub struct Annotation {
     pub path: PathBuf,
     pub size: f32,
     pub color: [f32; 3],
+    /// Drawing of a text box that MuPDF cannot write itself; empty otherwise.
+    pub art: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +192,8 @@ fn job(input: &Path, password: &str, output: &Path, op: &Op, save: &Save) -> Res
                 \"rect\":{},\"points\":[{}],\"size\":{},\"color\":{},\"text\":",
                 a.kind.name(), numbers(a.rect), points.join(","), a.size, numbers(a.color));
             string(&mut out, &a.text);
+            out.push_str(",\"art\":");
+            string(&mut out, &a.art);
             out.push_str(",\"path\":");
             string(&mut out, path_text(&a.path)?);
             out.push('}');
@@ -287,7 +291,7 @@ mod tests {
             page: 1,
             annotation: Annotation {
                 kind: Kind::Text, rect: [1.0, 2.0, 3.0, 4.0], points: vec![[5.0, 6.0]],
-                text: "a\"b\\c\nd".into(), path: PathBuf::new(), size: 12.0, color: [0.0, 0.0, 1.0],
+                text: "a\"b\\c\nd".into(), path: PathBuf::new(), size: 12.0, color: [0.0, 0.0, 1.0], art: String::new(),
             },
         };
         let job = job(Path::new("/a \"b\".pdf"), "p\"w", Path::new("/o.pdf"), &op, &Save::Keep).unwrap();

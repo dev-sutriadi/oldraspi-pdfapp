@@ -50,6 +50,8 @@ Halaman digambar oleh `mutool` dari paket Alpine `mupdf-tools`, yang ada di repo
 | `Esc` | Lepas alat, hapus sorotan pencarian, keluar dari layar penuh |
 | `Q`, `Ctrl+Q` | Keluar |
 
+Kotak teks dan catatan bisa diketik dengan keyboard Arab, Rusia, atau Yunani. Huruf Arab di kotak teks tampil bersambung kanan-ke-kiri dan berakhir di titik klik, juga setelah disimpan.
+
 ## Cara kerja dan batasnya
 
 - `rpdf` sendiri adalah biner kecil tanpa pustaka PDF. Setiap halaman digambar oleh `mutool` di
