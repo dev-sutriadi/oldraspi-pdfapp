@@ -1,6 +1,6 @@
 [package]
 name = "rpdf"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Pembaca PDF ringan untuk Raspberry Pi 1 (X11, mesin MuPDF)"
@@ -8,10 +8,10 @@ license = "MIT"
 
 [dependencies]
 ab_glyph = "0.2"
-ruztpi-bidi = { git = "https://github.com/dev-sutriadi/oldraspi-common", rev = "970e71c5ba7eab60336b60209e600ce6cee0269c" }
-ruztpi-ui = { git = "https://github.com/dev-sutriadi/oldraspi-common", rev = "970e71c5ba7eab60336b60209e600ce6cee0269c" }
-ruztpi-dialog = { git = "https://github.com/dev-sutriadi/oldraspi-common", rev = "970e71c5ba7eab60336b60209e600ce6cee0269c" }
-ruztpi-icons = { git = "https://github.com/dev-sutriadi/oldraspi-common", rev = "970e71c5ba7eab60336b60209e600ce6cee0269c" }
+ruztpi-bidi = { git = "https://github.com/dev-sutriadi/oldraspi-common", rev = "d0d90a7954cc5b1a009fb2c1098beb162682154d" }
+ruztpi-ui = { git = "https://github.com/dev-sutriadi/oldraspi-common", rev = "d0d90a7954cc5b1a009fb2c1098beb162682154d" }
+ruztpi-dialog = { git = "https://github.com/dev-sutriadi/oldraspi-common", rev = "d0d90a7954cc5b1a009fb2c1098beb162682154d" }
+ruztpi-icons = { git = "https://github.com/dev-sutriadi/oldraspi-common", rev = "d0d90a7954cc5b1a009fb2c1098beb162682154d" }
 x11rb = { version = "0.13", default-features = false, features = ["xkb"] }
 
 [profile.release]
