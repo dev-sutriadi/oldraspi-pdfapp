@@ -105,6 +105,7 @@ pub struct X {
     format: OutputFormat,
     max_request: usize,
     busy: Cursor,
+    cross: Cursor,
     first_key: u8,
     /// Plain and shifted symbol of every key.
     keys: Vec<[u32; 2]>,
@@ -125,10 +126,12 @@ impl X {
         let (font, busy) = (conn.generate_id()?, conn.generate_id()?);
         conn.open_font(font, b"cursor")?;
         conn.create_glyph_cursor(busy, font, font, 150, 151, 0, 0, 0, 0xffff, 0xffff, 0xffff)?;
+        let cross = conn.generate_id()?;
+        conn.create_glyph_cursor(cross, font, font, 34, 35, 0, 0, 0, 0xffff, 0xffff, 0xffff)?;
         conn.close_font(font)?;
         let max_request = conn.maximum_request_bytes().min(1 << 18);
         let mut x = X {
-            conn, root, screen: size, a, gc, format, max_request, busy, first_key: 0, keys: Vec::new(),
+            conn, root, screen: size, a, gc, format, max_request, busy, cross, first_key: 0, keys: Vec::new(),
         };
         x.load_keys()?;
         Ok(x)
@@ -214,8 +217,9 @@ impl X {
         Ok(())
     }
 
-    pub fn set_busy(&self, win: Window, busy: bool) -> Res<()> {
-        let cursor = if busy { self.busy } else { x11rb::NONE };
+    /// The pointer over a window: an hourglass, a crosshair or the usual arrow.
+    pub fn set_pointer(&self, win: Window, busy: bool, cross: bool) -> Res<()> {
+        let cursor = if busy { self.busy } else if cross { self.cross } else { x11rb::NONE };
         self.conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().cursor(cursor))?;
         self.conn.flush()?;
         Ok(())
@@ -261,8 +265,8 @@ impl X {
 }
 
 /// Smallest size of the main window: every menu fits inside it.
-pub const MIN_W: i32 = 360;
-pub const MIN_H: i32 = 240;
+pub const MIN_W: i32 = 500;
+pub const MIN_H: i32 = 340;
 
 #[cfg(test)]
 mod tests {

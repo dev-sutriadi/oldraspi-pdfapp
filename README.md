@@ -1,6 +1,6 @@
 # Ruztpi PDF (`rpdf`)
 
-Pembaca PDF sederhana untuk Raspberry Pi 1 (ARMv6) dengan Alpine Linux, X11, dan IceWM atau
+Pembaca dan pengolah PDF sederhana untuk Raspberry Pi 1 (ARMv6) dengan Alpine Linux, X11, dan IceWM atau
 `rdesk`. Tampilan dan nama mengikuti aplikasi [Ruztpi](https://github.com/dev-sutriadi/oldraspi-desktop)
 lainnya.
 
@@ -23,6 +23,13 @@ Halaman digambar oleh `mutool` dari paket Alpine `mupdf-tools`, yang ada di repo
 - Pindah halaman, lompat ke halaman tertentu, dan halaman terakhir yang dibaca diingat.
 - Paskan lebar, satu halaman, ukuran asli, perbesar 25% sampai 300%, putar, layar penuh.
 - Cari teks dengan sorotan hasil.
+- Atur halaman: putar, hapus, pindah, sisipkan halaman kosong.
+- Gabungkan atau sisipkan PDF lain, ambil halaman ke berkas baru, pisah dokumen per sekian halaman.
+- Pasang atau hapus kata sandi (AES-256), simpan salinan yang diperkecil, ekspor halaman ke PNG
+  dan teks ke `.txt`.
+- Tambah teks, catatan tempel, gambar atau cap (PNG, JPEG), stabilo, garis bawah, coretan, pena,
+  garis, panah, kotak, elips, dan tip-ex, dengan pilihan warna dan ukuran huruf.
+- Urungkan dan ulangi. Berkas asli baru berubah saat disimpan.
 
 | Tombol | Guna |
 |---|---|
@@ -34,7 +41,13 @@ Halaman digambar oleh `mutool` dari paket Alpine `mupdf-tools`, yang ada di repo
 | `L`, `R` | Putar ke kiri, ke kanan |
 | `Ctrl+F` atau `/`, `F3`, `Shift+F3` | Cari, hasil berikutnya, sebelumnya |
 | `F11` atau klik ganda | Layar penuh |
-| `Esc` | Hapus sorotan pencarian, keluar dari layar penuh |
+| `Ctrl+S`, `Ctrl+Shift+S` | Simpan, simpan sebagai |
+| `Ctrl+Z`, `Ctrl+Y` | Urungkan, ulangi |
+| `Ctrl+L`, `Ctrl+R`, `Del` | Putar halaman ke kiri, ke kanan, hapus halaman |
+| `T`, `N`, `G` | Teks, catatan tempel, gambar |
+| `S`, `U`, `D` | Stabilo, garis bawah, coret teks |
+| `P`, `I`, `A`, `K`, `E`, `X` | Pena, garis, panah, kotak, elips, tip-ex |
+| `Esc` | Lepas alat, hapus sorotan pencarian, keluar dari layar penuh |
 | `Q`, `Ctrl+Q` | Keluar |
 
 ## Cara kerja dan batasnya
@@ -45,6 +58,14 @@ Halaman digambar oleh `mutool` dari paket Alpine `mupdf-tools`, yang ada di repo
 - Halaman berisi gambar besar atau vektor rumit akan lambat di Pi 1.
 - Pencarian membaca dokumen beberapa halaman sekaligus dan hanya menemukan teks dalam satu baris.
   PDF hasil pindaian tanpa lapisan teks tidak bisa dicari.
+- Teks asli dokumen tidak bisa diubah. Tip-ex hanya menutupi: isi di bawahnya masih ada di
+  berkas, jadi jangan dipakai untuk menyembunyikan data rahasia.
+- Mengubah PDF yang bertanda tangan digital membuat tanda tangannya tidak berlaku.
+- Halaman sisipan kehilangan tautan dan isian formulirnya. Berkas berkata sandi tidak bisa
+  disisipkan sebelum kata sandinya dihapus. Kata sandi baru tidak boleh memuat koma.
+- Salinan "diperkecil" hanya memampatkan ulang; gambar tidak diturunkan resolusinya, sehingga
+  hasil pindaian hampir tidak mengecil.
+- Perubahan dikerjakan pada salinan di `~/.cache/rpdf`, dan urungkan menyimpan 10 langkah.
 - Belum ada daftar isi, pemilihan atau penyalinan teks, tautan, dan pencetakan.
 - Kata sandi dokumen diteruskan ke `mutool` sebagai argumen, sehingga terlihat di daftar proses
   selama `mutool` berjalan.

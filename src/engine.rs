@@ -37,7 +37,7 @@ pub struct Line {
     pub chars: Vec<(char, [f32; 4])>,
 }
 
-fn mutool(action: &str, password: &str) -> Command {
+pub(crate) fn mutool(action: &str, password: &str) -> Command {
     let mut command = Command::new(std::env::var_os("RPDF_MUTOOL").unwrap_or_else(|| "mutool".into()));
     command.arg(action);
     if !password.is_empty() {
@@ -49,7 +49,7 @@ fn mutool(action: &str, password: &str) -> Command {
 
 /// Runs the command and returns what it printed. Broken documents often make MuPDF
 /// complain and still deliver, so only a failing exit status counts as an error.
-fn run(mut command: Command) -> Result<Vec<u8>, Error> {
+pub(crate) fn run(mut command: Command) -> Result<Vec<u8>, Error> {
     let output = command.output().map_err(|e| match e.kind() {
         ErrorKind::NotFound => Error::Missing,
         _ => Error::Failed(e.to_string()),
@@ -61,8 +61,14 @@ fn run(mut command: Command) -> Result<Vec<u8>, Error> {
     if message.contains("cannot authenticate password") {
         return Err(Error::Password);
     }
-    let last = message.lines().rev().find(|l| !l.trim().is_empty());
-    Err(Error::Failed(last.map_or_else(|| output.status.to_string(), str::to_string)))
+    Err(Error::Failed(reason(&message).map_or_else(|| output.status.to_string(), str::to_string)))
+}
+
+/// The line of MuPDF's complaint that says what went wrong: a failing script is followed by
+/// the places it was at.
+fn reason(message: &str) -> Option<&str> {
+    let line = message.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("at "))?;
+    Some(line.strip_prefix("Error: ").unwrap_or(line))
 }
 
 pub fn page_sizes(path: &Path, password: &str) -> Result<Vec<PageSize>, Error> {
@@ -252,6 +258,12 @@ pub fn find(lines: &[Line], query: &str) -> Vec<[f32; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_errors_give_their_message() {
+        assert_eq!(reason("Error: needs-password\n\tat [string]:135\n"), Some("needs-password"));
+        assert_eq!(reason("warning: x\nargument error: bad\n"), Some("argument error: bad"));
+    }
 
     #[test]
     fn page_sizes_follow_crop_box_and_rotation() {

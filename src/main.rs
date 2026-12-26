@@ -1,5 +1,8 @@
 mod chrome;
+mod edit;
 mod engine;
+mod history;
+mod organize;
 mod icons;
 mod recent;
 mod ruztpi;
@@ -12,7 +15,10 @@ use ruztpi_dialog::MessageBox;
 use ruztpi_ui::State as _;
 use ruztpi_ui::draw;
 use draw::{Canvas, Fonts, Rect, DARK, FACE, LIGHT, LINE_H};
+use edit::Kind;
 use engine::{Bitmap, Error, PageSize};
+use history::{History, Scratch};
+use organize::{After, Ask, Purpose};
 use ruztpi_dialog::{FileDialog, Outcome};
 use std::{
     collections::HashMap,
@@ -22,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 use view::{Zoom, BACKGROUND, MARGIN};
-use worker::{Done, Job, Key, Source, Worker};
+use worker::{Done, Job, Key, Report, Source, Worker};
 use x::{Res, Surface, X};
 use x11rb::{
     connection::Connection,
@@ -54,6 +60,10 @@ const MATCH: u32 = 0xffe040;
 const CURRENT_MATCH: u32 = 0xff8020;
 
 struct Doc {
+    /// The user's file.
+    original: PathBuf,
+    /// Its changed copies; `source` is the current one.
+    history: History,
     source: Source,
     sizes: Vec<PageSize>,
     page: usize,
@@ -69,7 +79,7 @@ impl Doc {
     }
 
     fn name(&self) -> String {
-        file_name(&self.source.path)
+        file_name(&self.original)
     }
 
     fn cached(&self, key: Key) -> bool {
@@ -128,13 +138,6 @@ struct Search {
     seek: Option<Seek>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Ask {
-    Find,
-    GoTo,
-    Password,
-}
-
 struct Prompt {
     ask: Ask,
     text: String,
@@ -142,16 +145,19 @@ struct Prompt {
 }
 
 enum Dialog {
-    Open(Box<FileDialog>),
+    File(Box<FileDialog>, Purpose),
     Prompt(Prompt),
-    /// Whether the OK button is held down.
-    About(Box<MessageBox>),
+    Unsaved(Box<MessageBox>, After),
+    /// About, notes and errors: read and close.
+    Info(Box<MessageBox>),
 }
 
 /// What the pointer drags or holds in the workspace.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Grab {
     Page(i32, i32),
+    /// The positions passed while a tool is held on the page.
+    Draw(Vec<(i32, i32)>),
     Bar { vertical: bool, part: Part, offset: i32 },
 }
 
@@ -192,6 +198,17 @@ struct App {
     busy: bool,
     title: String,
     running: bool,
+    scratch: Scratch,
+    /// A change or export not yet sent to the worker.
+    pending: Option<Job>,
+    /// What the worker is doing to the document, said in the status bar.
+    working: Option<String>,
+    tool: Option<Kind>,
+    color: Cmd,
+    size: Cmd,
+    /// The picture the image tool places.
+    picture: PathBuf,
+    cross: bool,
 }
 
 impl App {
@@ -225,6 +242,14 @@ impl App {
             busy: false,
             title: String::new(),
             running: true,
+            scratch: Scratch::new(),
+            pending: None,
+            working: None,
+            tool: None,
+            color: Cmd::Black,
+            size: Cmd::Medium,
+            picture: PathBuf::new(),
+            cross: false,
         };
         if let Some(path) = argument {
             app.open(path);
@@ -258,8 +283,9 @@ impl App {
 
     fn close_document(&mut self) {
         if let Some(doc) = self.doc.take() {
-            recent::remember(&doc.source.path, doc.page);
+            recent::remember(&doc.original, doc.page);
         }
+        self.tool = None;
         self.search = Search::default();
         self.grab = None;
     }
@@ -276,6 +302,13 @@ impl App {
             actual: self.zoom == Zoom::Fixed(1.0),
             toolbar: self.toolbar,
             status: self.status,
+            undo: doc.is_some_and(|d| d.history.can_undo()),
+            redo: doc.is_some_and(|d| d.history.can_redo()),
+            modified: doc.is_some_and(|d| d.history.modified()),
+            protected: doc.is_some_and(|d| !d.source.password.is_empty()),
+            tool: self.tool.map(Cmd::Tool),
+            color: self.color,
+            size: self.size,
         }
     }
 
@@ -474,16 +507,24 @@ impl App {
         Ok(())
     }
 
-    fn close_dialog(&mut self) -> Res<()> {
-        if let Some((surface, _)) = self.dialog.take() {
-            self.x.conn.destroy_window(surface.win)?;
-        }
+    fn take_dialog(&mut self) -> Res<Option<Dialog>> {
         self.repeat_at = None;
-        Ok(())
+        let Some((surface, dialog)) = self.dialog.take() else { return Ok(None) };
+        self.x.conn.destroy_window(surface.win)?;
+        Ok(Some(dialog))
+    }
+
+    fn close_dialog(&mut self) -> Res<()> {
+        self.take_dialog().map(drop)
     }
 
     fn prompt(&mut self, ask: Ask, title: &str) -> Res<()> {
-        let text = if ask == Ask::Find { self.search.query.clone() } else { String::new() };
+        let page = self.doc.as_ref().map_or(1, |d| d.page + 1);
+        let text = match ask {
+            Ask::Find => self.search.query.clone(),
+            Ask::Delete | Ask::Extract => page.to_string(),
+            _ => String::new(),
+        };
         self.show_dialog(Dialog::Prompt(Prompt { ask, text, held: None }), PROMPT, title)
     }
 
@@ -500,7 +541,11 @@ impl App {
                     self.opening = Some(Source { path, password: text });
                 }
             }
-            Ask::Find => {}
+            _ => {
+                if let Err(error) = self.answer_change(ask, text) {
+                    eprintln!("rpdf: {error}");
+                }
+            }
         }
     }
 
@@ -519,16 +564,7 @@ impl App {
         }
         let page = self.doc.as_ref().map_or(0, |d| d.page);
         match cmd {
-            Cmd::Open => {
-                let dir = self.doc.as_ref()
-                    .and_then(|d| d.source.path.parent())
-                    .map(Path::to_path_buf)
-                    .or_else(|| env::var_os("HOME").map(PathBuf::from))
-                    .unwrap_or_else(|| PathBuf::from("/"));
-                let files = FileDialog::open(&dir).extensions(&["pdf"]).type_label(tr("Dokumen PDF", "PDF documents"));
-                let dialog = Dialog::Open(Box::new(files));
-                self.show_dialog(dialog, (ruztpi_dialog::WIDTH, ruztpi_dialog::HEIGHT), tr("Buka", "Open"))?;
-            }
+            Cmd::Open => self.choose_open()?,
             Cmd::Previous => self.go(page.saturating_sub(1), false),
             Cmd::Next => self.go(page + 1, false),
             Cmd::First => self.go(0, false),
@@ -537,7 +573,7 @@ impl App {
             Cmd::Find => self.prompt(Ask::Find, tr("Cari teks", "Find text"))?,
             Cmd::FindNext => self.find_next(true),
             Cmd::FindPrevious => self.find_next(false),
-            Cmd::Exit => self.running = false,
+            Cmd::Exit => self.leave(After::Exit)?,
             Cmd::ZoomIn | Cmd::ZoomOut => {
                 if let Some(g) = self.geometry() {
                     self.set_zoom(view::step(g.dpi, cmd == Cmd::ZoomIn));
@@ -560,7 +596,15 @@ impl App {
                 ];
                 let about = MessageBox::about(tr("Tentang rpdf", "About rpdf"), &lines, &icons::app_icon());
                 let size = about.size();
-                self.show_dialog(Dialog::About(Box::new(about)), size, tr("Tentang rpdf", "About rpdf"))?;
+                self.show_dialog(Dialog::Info(Box::new(about)), size, tr("Tentang rpdf", "About rpdf"))?;
+            }
+            Cmd::Black | Cmd::Red | Cmd::Blue => self.color = cmd,
+            Cmd::Small | Cmd::Medium | Cmd::Large => self.size = cmd,
+            Cmd::Save | Cmd::SaveAs | Cmd::SaveSmall | Cmd::ExportImage | Cmd::ExportText | Cmd::SetPassword
+            | Cmd::RemovePassword | Cmd::Undo | Cmd::Redo | Cmd::PageLeft | Cmd::PageRight | Cmd::DeletePages
+            | Cmd::MoveUp | Cmd::MoveDown | Cmd::MoveTo | Cmd::BlankPage | Cmd::InsertFile | Cmd::AppendFile
+            | Cmd::Extract | Cmd::Split | Cmd::Tool(_) | Cmd::ReadNotes | Cmd::ClearAnnotations => {
+                self.organize(cmd)?;
             }
         }
         Ok(())
@@ -588,6 +632,12 @@ impl App {
                 0x71 | 0x51 => self.run(Cmd::Exit),
                 0x2b | 0x3d => self.run(Cmd::ZoomIn),
                 0x2d => self.run(Cmd::ZoomOut),
+                0x73 | 0x53 if shift => self.run(Cmd::SaveAs),
+                0x73 | 0x53 => self.run(Cmd::Save),
+                0x7a | 0x5a => self.run(Cmd::Undo),
+                0x79 | 0x59 => self.run(Cmd::Redo),
+                0x6c | 0x4c => self.run(Cmd::PageLeft),
+                0x72 | 0x52 => self.run(Cmd::PageRight),
                 _ => Ok(()),
             };
         }
@@ -624,13 +674,32 @@ impl App {
             0xffc0 if shift => self.run(Cmd::FindPrevious)?,
             0xffc0 => self.run(Cmd::FindNext)?,
             0xffc8 => self.run(Cmd::FullScreen)?,
+            0xff1b if self.tool.is_some() => self.tool = None,
+            0xffff => self.run(Cmd::DeletePages)?,
             0xff1b if !self.search.query.is_empty() => {
                 self.search = Search::default();
                 self.notice = None;
             }
             0xff1b if self.fullscreen => self.set_fullscreen(false)?,
             0x71 | 0x51 => self.run(Cmd::Exit)?,
-            _ => {}
+            _ => {
+                let kind = match char::from_u32(symbol).map(|c| c.to_ascii_lowercase()) {
+                    Some('t') => Kind::Text,
+                    Some('n') => Kind::Note,
+                    Some('g') => Kind::Image,
+                    Some('s') => Kind::Highlight,
+                    Some('u') => Kind::Underline,
+                    Some('d') => Kind::StrikeOut,
+                    Some('p') => Kind::Ink,
+                    Some('i') => Kind::Line,
+                    Some('a') => Kind::Arrow,
+                    Some('k') => Kind::Box,
+                    Some('e') => Kind::Ellipse,
+                    Some('x') => Kind::Cover,
+                    _ => return Ok(()),
+                };
+                self.run(Cmd::Tool(kind))?;
+            }
         }
         Ok(())
     }
@@ -700,6 +769,10 @@ impl App {
                 return Ok(());
             }
         }
+        if self.tool.is_some() && self.page_point(x, y, true).is_some() {
+            self.grab = Some(Grab::Draw(vec![(x, y)]));
+            return Ok(());
+        }
         if self.area().contains(x, y) {
             if self.is_double(e) {
                 return self.run(Cmd::FullScreen);
@@ -710,7 +783,13 @@ impl App {
     }
 
     fn motion(&mut self, x: i32, y: i32) {
-        match self.grab {
+        if let Some(Grab::Draw(path)) = &mut self.grab {
+            if path.len() < 4000 && path.last() != Some(&(x, y)) {
+                path.push((x, y));
+            }
+            return;
+        }
+        match self.grab.clone() {
             Some(Grab::Page(px, py)) => {
                 self.pan(px - x, py - y);
                 self.grab = Some(Grab::Page(x, y));
@@ -731,7 +810,14 @@ impl App {
 
     fn release(&mut self, x: i32, y: i32) -> Res<()> {
         self.repeat_at = None;
-        if self.grab.take().is_some() || self.fullscreen {
+        if let Some(grab) = self.grab.take() {
+            if let Grab::Draw(mut path) = grab {
+                path.push((x, y));
+                self.drawn(&path)?;
+            }
+            return Ok(());
+        }
+        if self.fullscreen {
             return Ok(());
         }
         let state = self.state();
@@ -753,18 +839,20 @@ impl App {
         let Some((surface, dialog)) = &mut self.dialog else { return Ok(()) };
         let mut outcome = Outcome::Stay;
         let mut answered = None;
+        let mut replied = None;
+        let held = |state: KeyButMask, mask: KeyButMask| u16::from(state) & u16::from(mask) != 0;
+        let ctrl_or_alt = |state: KeyButMask| held(state, KeyButMask::CONTROL | KeyButMask::MOD1);
         match (event, dialog) {
             (Event::Expose(_), _) => surface.expose(),
             (Event::ClientMessage(_), _) => outcome = Outcome::Cancel,
-            (Event::KeyPress(e), Dialog::Open(d)) => {
-                let ctrl = u16::from(e.state) & u16::from(ModMask::CONTROL | ModMask::M1) != 0;
-                outcome = d.key(symbol, ctrl);
+            (Event::KeyPress(e), Dialog::File(d, _)) => {
+                outcome = d.key_with(symbol, ctrl_or_alt(e.state), held(e.state, KeyButMask::SHIFT));
             }
             (Event::KeyPress(e), Dialog::Prompt(p)) => {
-                let ctrl = u16::from(e.state) & u16::from(ModMask::CONTROL | ModMask::M1) != 0;
+                let ctrl = ctrl_or_alt(e.state);
                 match symbol {
                     0xff1b => outcome = Outcome::Cancel,
-                    0xff0d => answered = Some((p.ask, std::mem::take(&mut p.text))),
+                    0xff0d => answered = Some((p.ask.clone(), std::mem::take(&mut p.text))),
                     0xff08 => {
                         p.text.pop();
                     }
@@ -773,12 +861,13 @@ impl App {
                     _ => p.text.extend(typed(symbol).filter(|_| p.text.len() < 200)),
                 }
             }
-            (Event::KeyPress(_), Dialog::About(b)) if b.key(symbol).is_some() => {
-                outcome = Outcome::Cancel;
-            }
-            (Event::ButtonPress(e), Dialog::Open(d)) => match e.detail {
+            (Event::KeyPress(_), Dialog::Unsaved(b, _) | Dialog::Info(b)) => replied = b.key(symbol),
+            (Event::ButtonPress(e), Dialog::File(d, _)) => match e.detail {
                 1 => {
-                    outcome = d.press(e.event_x.into(), e.event_y.into(), double);
+                    outcome = d.press_with(
+                        e.event_x.into(), e.event_y.into(), double,
+                        held(e.state, KeyButMask::CONTROL), held(e.state, KeyButMask::SHIFT),
+                    );
                     self.repeat_at = Some(Instant::now() + REPEAT_DELAY);
                 }
                 4 | 5 => d.wheel(e.detail == 5),
@@ -788,25 +877,21 @@ impl App {
                 let (x, y) = (e.event_x.into(), e.event_y.into());
                 p.held = [PROMPT_OK, PROMPT_CANCEL].into_iter().find(|r| r.contains(x, y));
             }
-            (Event::ButtonPress(e), Dialog::About(b)) if e.detail == 1 => {
+            (Event::ButtonPress(e), Dialog::Unsaved(b, _) | Dialog::Info(b)) if e.detail == 1 => {
                 b.press(e.event_x.into(), e.event_y.into());
             }
-            (Event::MotionNotify(e), Dialog::Open(d)) => d.motion(e.event_x.into(), e.event_y.into()),
+            (Event::MotionNotify(e), Dialog::File(d, _)) => d.motion(e.event_x.into(), e.event_y.into()),
             (Event::ButtonRelease(e), dialog) if e.detail == 1 => {
                 self.repeat_at = None;
                 let (x, y) = (e.event_x.into(), e.event_y.into());
                 match dialog {
-                    Dialog::Open(d) => outcome = d.release(x, y),
+                    Dialog::File(d, _) => outcome = d.release(x, y),
                     Dialog::Prompt(p) => match p.held.take().filter(|r| r.contains(x, y)) {
-                        Some(PROMPT_OK) => answered = Some((p.ask, std::mem::take(&mut p.text))),
+                        Some(PROMPT_OK) => answered = Some((p.ask.clone(), std::mem::take(&mut p.text))),
                         Some(_) => outcome = Outcome::Cancel,
                         None => {}
                     },
-                    Dialog::About(b) => {
-                        if b.release(x, y).is_some() {
-                            outcome = Outcome::Cancel;
-                        }
-                    }
+                    Dialog::Unsaved(b, _) | Dialog::Info(b) => replied = b.release(x, y),
                 }
             }
             _ => {}
@@ -816,14 +901,22 @@ impl App {
             self.answer(ask, text);
             return Ok(());
         }
+        if let Some(answer) = replied {
+            if let Some(Dialog::Unsaved(_, after)) = self.take_dialog()? {
+                self.answered_unsaved(answer, after);
+            }
+            return Ok(());
+        }
         match outcome {
             Outcome::Stay => Ok(()),
             Outcome::Cancel => self.cancel(),
-            Outcome::Accept(path) => {
-                self.close_dialog()?;
-                self.open(&path);
-                Ok(())
-            }
+            Outcome::Accept(path) => match self.take_dialog()? {
+                Some(Dialog::File(d, purpose)) => {
+                    let all = d.chosen().to_vec();
+                    self.chosen(purpose, path, all)
+                }
+                _ => Ok(()),
+            },
         }
     }
 
@@ -867,7 +960,7 @@ impl App {
                     self.x.conn.configure_window(dialog.win, &raise)?;
                 }
             }
-            Event::ClientMessage(_) => self.running = false,
+            Event::ClientMessage(_) => self.leave(After::Exit)?,
             Event::KeyPress(e) => self.key(&e)?,
             Event::ButtonPress(e) => self.press(&e)?,
             Event::MotionNotify(e) => self.motion(e.event_x.into(), e.event_y.into()),
@@ -891,6 +984,8 @@ impl App {
                 self.notice = None;
                 let page = recent::page(&source.path).unwrap_or(0).min(sizes.len() - 1);
                 self.doc = Some(Doc {
+                    original: source.path.clone(),
+                    history: History::new(source.path.clone(), source.password.clone()),
                     source, sizes, page, rotate: 0, scroll: (0, 0), cache: Vec::new(), failed: None,
                 });
                 if page > 0 {
@@ -910,6 +1005,24 @@ impl App {
                 self.prompt(Ask::Password, title)?;
             }
             Done::Open(source, Err(error)) => self.fail(&source.path, &message(&error)),
+            Done::Version(change, version, result) => self.changed(change, version, result),
+            Done::Task(report, result) => {
+                self.working = None;
+                match (report, result) {
+                    (Report::Status, Ok(text)) => self.notice = Some(text),
+                    (Report::Notes, Ok(text)) => {
+                        let title = tr("Catatan di halaman ini", "Notes on this page");
+                        let none = tr("Tidak ada catatan di halaman ini.", "There are no notes on this page.");
+                        self.inform(title, if text.is_empty() { none } else { &text });
+                    }
+                    (_, Err(error)) => {
+                        let title = tr("Gagal", "Failed");
+                        let why = message(&error);
+                        eprintln!("rpdf: {why}");
+                        self.inform(title, &why);
+                    }
+                }
+            }
             Done::Render(source, key, result) => {
                 let wanted = self.geometry().map(|g| g.key);
                 let (Some(doc), Some(wanted)) = (&mut self.doc, wanted) else { return Ok(()) };
@@ -955,7 +1068,14 @@ impl App {
             self.worker.send(Job::Open(source));
             return;
         }
-        if self.resize_at.is_some() || self.loading.is_some() {
+        if self.loading.is_some() {
+            return;
+        }
+        if let Some(job) = self.pending.take() {
+            self.worker.send(job);
+            return;
+        }
+        if self.resize_at.is_some() || self.working.is_some() {
             return;
         }
         let (Some(g), Some(doc)) = (self.geometry(), &self.doc) else { return };
@@ -998,7 +1118,7 @@ impl App {
     fn follow(&mut self) -> Res<()> {
         let title = self.doc.as_ref().map_or_else(
             || "Ruztpi PDF".to_string(),
-            |d| format!("{} - Ruztpi PDF", d.name()),
+            |d| format!("{}{} - Ruztpi PDF", if d.history.modified() { "*" } else { "" }, d.name()),
         );
         if title != self.title {
             self.x.set_title(self.main.win, &title)?;
@@ -1006,10 +1126,11 @@ impl App {
         }
         let waiting = self.doc.as_ref().zip(self.geometry())
             .is_some_and(|(d, g)| !d.cached(g.key) && d.failed.as_ref().is_none_or(|f| f.0 != g.key));
-        let busy = waiting || self.loading.is_some() && self.dialog.is_none();
-        if busy != self.busy {
-            self.x.set_busy(self.main.win, busy)?;
-            self.busy = busy;
+        let busy = waiting || self.working.is_some() || self.loading.is_some() && self.dialog.is_none();
+        let cross = self.tool.is_some();
+        if (busy, cross) != (self.busy, self.cross) {
+            self.x.set_pointer(self.main.win, busy, cross)?;
+            (self.busy, self.cross) = (busy, cross);
         }
         Ok(())
     }
@@ -1019,6 +1140,7 @@ impl App {
         let state = self.state();
         let geometry = self.geometry();
         let bars = [self.scroll_bar(false), self.scroll_bar(true)];
+        let tool = self.tool;
         let c = &mut self.main.canvas;
         if !self.fullscreen {
             c.field(Rect::new(area.x - 2, area.y - 2, area.w + 4, area.h + 4), FACE);
@@ -1041,6 +1163,9 @@ impl App {
                     let r = Rect::new(left + at(b[0]), top + at(b[1]), at(b[2] - b[0]), at(b[3] - b[1]));
                     let current = self.search.current == Some((doc.page, i));
                     mark(c, view, r, if current { CURRENT_MATCH } else { MATCH });
+                }
+                if let (Some(kind), Some(Grab::Draw(path))) = (tool, &self.grab) {
+                    App::preview(kind, path, c, view);
                 }
             } else if let Some((_, why)) = doc.failed.as_ref().filter(|f| f.0 == g.key) {
                 let title = tr("Halaman ini tidak dapat ditampilkan", "This page cannot be shown");
@@ -1071,8 +1196,9 @@ impl App {
             }
         }
         let mut status = [String::new(), String::new(), String::new(), String::new()];
-        status[0] = match (&self.notice, &self.doc) {
+        status[0] = match (self.working.as_ref().or(self.notice.as_ref()), &self.doc) {
             (Some(notice), _) => notice.clone(),
+            (None, Some(doc)) if doc.history.modified() => format!("*{}", doc.name()),
             (None, Some(doc)) => doc.name(),
             (None, None) => tr("Ctrl+O untuk membuka dokumen", "Ctrl+O opens a document").into(),
         };
@@ -1092,19 +1218,15 @@ impl App {
         let Some((surface, dialog)) = &mut self.dialog else { return };
         let (c, f) = (&mut surface.canvas, &mut self.fonts);
         match dialog {
-            Dialog::Open(d) => c.px.copy_from_slice(d.render()),
+            Dialog::File(d, _) => c.px.copy_from_slice(d.render()),
             Dialog::Prompt(p) => {
                 c.fill(Rect::new(0, 0, c.w, c.h), FACE);
-                let label = match p.ask {
-                    Ask::Find => tr("Teks yang dicari:", "Find:"),
-                    Ask::GoTo => tr("Nomor halaman:", "Page number:"),
-                    Ask::Password => tr("Dokumen ini dikunci. Kata sandi:", "This document is locked. Password:"),
-                };
-                f.text(c, 12, 12, label, DARK);
+                f.text(c, 12, 12, p.ask.label(), DARK);
                 c.field(PROMPT_FIELD, LIGHT);
-                let mut shown: String = match p.ask {
-                    Ask::Password => p.text.chars().map(|_| '*').collect(),
-                    _ => p.text.clone(),
+                let mut shown: String = if p.ask.hidden() {
+                    p.text.chars().map(|_| '*').collect()
+                } else {
+                    p.text.clone()
                 };
                 while f.width(&shown) > PROMPT_FIELD.w - 14 {
                     shown.remove(0);
@@ -1115,7 +1237,7 @@ impl App {
                 draw::button(c, f, PROMPT_OK, "OK", p.held == Some(PROMPT_OK));
                 draw::button(c, f, PROMPT_CANCEL, tr("Batal", "Cancel"), p.held == Some(PROMPT_CANCEL));
             }
-            Dialog::About(b) => c.px.copy_from_slice(b.render()),
+            Dialog::Unsaved(b, _) | Dialog::Info(b) => c.px.copy_from_slice(b.render()),
         }
     }
 
@@ -1128,8 +1250,8 @@ impl App {
             self.pan(0, 0);
         }
         if due(self.repeat_at) {
-            let held = match (&mut self.dialog, self.grab) {
-                (Some((_, Dialog::Open(d))), _) => d.repeat(),
+            let held = match (&mut self.dialog, self.grab.clone()) {
+                (Some((_, Dialog::File(d, _))), _) => d.repeat(),
                 (None, Some(Grab::Bar { vertical, part, .. })) if part != Part::Thumb => {
                     if let Some(bar) = self.scroll_bar(vertical) {
                         self.scroll_bar_to(vertical, bar.stepped(part, LINE));
@@ -1276,6 +1398,8 @@ mod tests {
     fn cache_keeps_the_wanted_page_and_its_neighbours() {
         let key = |page, dpi| Key { page, dpi, rotate: 0 };
         let mut doc = Doc {
+            original: "/a.pdf".into(),
+            history: History::new("/a.pdf".into(), String::new()),
             source: Source { path: "/a.pdf".into(), password: String::new() },
             sizes: Vec::new(), page: 0, rotate: 0, scroll: (0, 0), cache: Vec::new(), failed: None,
         };
