@@ -2,6 +2,8 @@
 //! pages, passwords, exports and the annotation tools.
 
 use crate::{
+    ink,
+    pages::Mark,
     chrome::{tr, Cmd},
     draw::{Canvas, Rect},
     edit::{self, Annotation, Kind, Op, Save},
@@ -11,11 +13,12 @@ use crate::{
     message,
     view,
     worker::{Change, Edit, Job, Report},
-    App, Dialog,
+    App, Dialog, Grab, Later, MARK_DELAY,
 };
 use crate::x::Res;
 use ruztpi_dialog::{Answer, FileDialog, FileIcon, MessageBox};
 use std::{
+    time::{Duration, Instant},
     env, fs,
     path::{Path, PathBuf},
 };
@@ -127,6 +130,7 @@ impl App {
     }
 
     fn start(&mut self, job: Job, doing: &str) {
+        self.quiet = false;
         self.pending = Some(job);
         self.working = Some(doing.to_string());
         self.notice = None;
@@ -170,7 +174,6 @@ impl App {
             Ok(()) => {
                 doc.original = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
                 doc.source.path = doc.history.current().path.clone();
-                doc.cache.clear();
                 let saved = tr("Disimpan", "Saved");
                 self.notice = Some(format!("{saved}: {}", doc.name()));
                 true
@@ -193,12 +196,12 @@ impl App {
 
     /// Opens another document or quits, asking first about changes not saved.
     pub(crate) fn leave(&mut self, after: After) -> Res<()> {
-        if self.working.is_some() || self.pending.is_some() {
+        if (self.working.is_some() || self.pending.is_some()) && !self.quiet {
             self.notice = Some(tr("Tunggu, masih bekerja...", "Wait, still working...").into());
             return Ok(());
         }
         match &self.doc {
-            Some(doc) if doc.history.modified() => {
+            Some(doc) if self.modified() => {
                 let question = MessageBox::save_changes(&doc.name());
                 let (size, title) = (question.size(), question.title().to_string());
                 self.show_dialog(Dialog::Unsaved(Box::new(question), after), size, &title)
@@ -219,6 +222,10 @@ impl App {
 
     pub(crate) fn answered_unsaved(&mut self, answer: Answer, after: After) {
         match answer {
+            Answer::Yes if !self.marks.is_empty() => {
+                self.later = Some(Later::Save(after));
+                self.write_marks();
+            }
             Answer::Yes => {
                 let Some(target) = self.doc.as_ref().map(|d| d.original.clone()) else { return };
                 if self.save_to(&target) {
@@ -263,6 +270,15 @@ impl App {
 
     /// Runs a menu command that concerns changing or writing documents.
     pub(crate) fn organize(&mut self, cmd: Cmd) -> Res<()> {
+        if !self.marks.is_empty() && !matches!(cmd, Cmd::Tool(_)) {
+            if cmd == Cmd::Undo && self.marks.last().is_some_and(|m| !m.sent) {
+                self.marks.pop();
+                return Ok(());
+            }
+            self.later = Some(Later::Run(cmd));
+            self.write_marks();
+            return Ok(());
+        }
         let Some(doc) = &self.doc else { return Ok(()) };
         let (page, pages) = (doc.page, doc.sizes.len());
         let original = doc.original.clone();
@@ -522,11 +538,16 @@ impl App {
     /// The new version of the document is ready.
     pub(crate) fn changed(&mut self, change: Change, version: Version, result: Result<Vec<PageSize>, engine::Error>) {
         self.working = None;
+        self.quiet = false;
         let Some(doc) = &mut self.doc else { return };
         let sizes = match result {
             Ok(sizes) => sizes,
             Err(error) => {
-                if matches!(change, Change::Edit(_)) {
+                self.later = None;
+                for m in &mut self.marks {
+                    m.sent = false;
+                }
+                if !matches!(change, Change::Undo | Change::Redo) {
                     let _ = fs::remove_file(&version.path);
                 }
                 let title = tr("Perubahan gagal", "The change failed");
@@ -537,45 +558,58 @@ impl App {
             }
         };
         match change {
-            Change::Edit(page) => {
+            Change::Edit(_) | Change::Marks | Change::Clear(_) => {
                 for gone in doc.history.push(version.clone()) {
                     if self.scratch.owns(&gone) {
                         let _ = fs::remove_file(gone);
                     }
                 }
-                if page != usize::MAX {
+                if let Change::Edit(page @ 0..usize::MAX) = change {
                     doc.page = page;
                 }
             }
             Change::Undo => doc.history.step(false),
             Change::Redo => doc.history.step(true),
         }
+        // What was drawn before stands in until the pages are drawn again.
+        let moved = matches!(change, Change::Edit(_)) || doc.sizes != sizes;
+        for d in &mut doc.cache {
+            d.stale |= match change {
+                Change::Marks => false,
+                Change::Clear(page) => d.key.page == page,
+                _ => true,
+            };
+        }
         doc.page = doc.page.min(sizes.len() - 1);
-        doc.sizes = sizes;
+        if moved {
+            doc.cache.clear();
+            doc.heavy.clear();
+            doc.revision = crate::revision();
+            doc.sizes = sizes;
+        }
         doc.source.path = version.path;
         doc.source.password = version.password;
-        doc.cache.clear();
-        doc.failed = None;
+        doc.failed.clear();
+        if change == Change::Marks {
+            self.settle_marks();
+            self.go_on();
+            return;
+        }
         self.search = Default::default();
-        self.pan(0, 0);
-        if doc_modified(self) {
+        self.stay();
+        if self.modified() {
             self.notice = Some(tr("Diubah, belum disimpan (Ctrl+S)", "Changed, not saved yet (Ctrl+S)").into());
         }
     }
 
-    /// The point of the page, in points from its top left as the file has it, under a window
-    /// position. `inside` asks for positions on the page only; otherwise the nearest one.
-    pub(crate) fn page_point(&self, x: i32, y: i32, inside: bool) -> Option<[f32; 2]> {
-        let (g, doc) = (self.geometry()?, self.doc.as_ref()?);
-        let area = self.area();
-        let left = area.x + view::origin(g.page.0, g.view.0, doc.scroll.0);
-        let top = area.y + view::origin(g.page.1, g.view.1, doc.scroll.1);
-        if inside && !Rect::new(left, top, g.page.0, g.page.1).contains(x, y) {
-            return None;
-        }
+    /// The point of the current page, in points from its top left as the file has it, nearest
+    /// to a window position.
+    pub(crate) fn page_point(&self, x: i32, y: i32) -> Option<[f32; 2]> {
+        let doc = self.doc.as_ref()?;
+        let p = self.placed().into_iter().find(|p| p.page == doc.page)?;
         let shown = doc.size(doc.page);
-        let at = |v: i32, side: f32| (v as f32 * 72.0 / g.dpi).clamp(0.0, side);
-        let (x, y) = (at(x - left, shown.w), at(y - top, shown.h));
+        let at = |v: i32, side: f32| ((v as f32 + 0.5) * 72.0 / p.dpi).clamp(0.0, side);
+        let (x, y) = (at(x - p.rect.x, shown.w), at(y - p.rect.y, shown.h));
         // Undo the turn of the view.
         let back = view::turn_box([x, y, x, y], shown, (360 - doc.rotate) % 360);
         Some([back[0], back[1]])
@@ -594,17 +628,72 @@ impl App {
                 Cmd::Large => 20.0,
                 _ => 14.0,
             },
-            color: match self.color {
-                Cmd::Red => RED,
-                Cmd::Blue => BLUE,
-                _ => BLACK,
-            },
+            color: self.pen_color(),
         }
     }
 
+    pub(crate) fn pen_color(&self) -> [f32; 3] {
+        match self.color {
+            Cmd::Red => RED,
+            Cmd::Blue => BLUE,
+            _ => BLACK,
+        }
+    }
+
+    /// Adds an annotation. It shows at once; writing it into the document waits for a pause,
+    /// so that the next stroke of a pen does not have to.
     fn annotate(&mut self, annotation: Annotation) {
         let Some(page) = self.doc.as_ref().map(|d| d.page) else { return };
-        self.change(Op::Annotate { page, annotation }, Save::Keep);
+        let delay = if ink::paintable(annotation.kind) { MARK_DELAY } else { Duration::ZERO };
+        self.marks.push(Mark { page, annotation, sent: false });
+        self.marks_at = Some(Instant::now() + delay);
+        self.notice = None;
+    }
+
+    /// Hands the new annotations to the worker, or tries again a little later.
+    pub(crate) fn write_marks(&mut self) {
+        self.marks_at = None;
+        if self.marks.iter().all(|m| m.sent) {
+            return;
+        }
+        let occupied = self.pending.is_some() || self.working.is_some() || self.loading.is_some();
+        if occupied || matches!(self.grab, Some(Grab::Draw(_))) {
+            self.marks_at = Some(Instant::now() + Duration::from_millis(300));
+            return;
+        }
+        for m in &mut self.marks {
+            m.sent = true;
+        }
+        let items = self.marks.iter().map(|m| (m.page, m.annotation.clone())).collect();
+        self.change(Op::Annotate(items), Save::Keep);
+        self.quiet = self.working.is_some();
+        if !self.quiet {
+            // There is no room for the new version; the message is in the status bar.
+            self.later = None;
+            self.marks.iter_mut().for_each(|m| m.sent = false);
+        }
+    }
+
+    /// The annotations are written: does what waited for that.
+    fn go_on(&mut self) {
+        if !self.marks.is_empty() {
+            self.marks_at.get_or_insert_with(|| Instant::now() + MARK_DELAY);
+            if self.later.is_some() {
+                self.marks_at = Some(Instant::now());
+            }
+            return;
+        }
+        let result = match self.later.take() {
+            Some(Later::Run(cmd)) => self.run(cmd),
+            Some(Later::Save(after)) => {
+                self.answered_unsaved(Answer::Yes, after);
+                Ok(())
+            }
+            None => Ok(()),
+        };
+        if let Err(error) = result {
+            eprintln!("rpdf: {error}");
+        }
     }
 
     fn add_text(&mut self, at: [f32; 2], text: String) {
@@ -639,7 +728,7 @@ impl App {
     pub(crate) fn drawn(&mut self, path: &[(i32, i32)]) -> Res<()> {
         let Some(kind) = self.tool else { return Ok(()) };
         let (Some(&first), Some(&last)) = (path.first(), path.last()) else { return Ok(()) };
-        let (Some(a), Some(b)) = (self.page_point(first.0, first.1, false), self.page_point(last.0, last.1, false))
+        let (Some(a), Some(b)) = (self.page_point(first.0, first.1), self.page_point(last.0, last.1))
         else {
             return Ok(());
         };
@@ -661,7 +750,8 @@ impl App {
                 match kind {
                     Kind::Line | Kind::Arrow => shape.points = vec![a, b],
                     Kind::Ink => {
-                        shape.points = path.iter().filter_map(|&(x, y)| self.page_point(x, y, false)).collect();
+                        let path: Vec<_> = path.iter().filter_map(|&(x, y)| self.page_point(x, y)).collect();
+                        shape.points = ink::smooth(&path);
                     }
                     _ => {}
                 }
@@ -707,10 +797,6 @@ impl App {
         }
     }
 
-}
-
-fn doc_modified(app: &App) -> bool {
-    app.doc.as_ref().is_some_and(|d| d.history.modified())
 }
 
 #[cfg(test)]

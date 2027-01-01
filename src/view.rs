@@ -69,6 +69,70 @@ pub fn max_scroll(page: i32, view: i32) -> i32 {
     (page + 2 * MARGIN - view).max(0)
 }
 
+/// Pages taller than this many pixels are drawn in parts, so that the part on screen comes first.
+const WHOLE: i32 = 1600;
+const PART: i32 = 800;
+/// Rows of a part of a page that takes long to draw.
+pub const STRIP: i32 = 160;
+
+/// Number of parts a page of `h` pixels is drawn in. `heavy` pages have smaller ones.
+pub fn parts(h: i32, heavy: bool) -> usize {
+    match heavy {
+        true => (h / STRIP).max(1) as usize,
+        false if h <= WHOLE => 1,
+        false => (h / PART) as usize,
+    }
+}
+
+/// First and last row (not included) of a part of a page of `h` pixels.
+pub fn rows(h: i32, part: usize, heavy: bool) -> (i32, i32) {
+    let parts = parts(h, heavy);
+    let step = if heavy { STRIP } else { PART };
+    (part as i32 * step, if part + 1 >= parts { h } else { (part as i32 + 1) * step })
+}
+
+/// Space between two pages.
+const GAP: i32 = 8;
+
+/// All pages below one another: where each starts and how large it is.
+#[derive(Default)]
+pub struct Flow {
+    pub dpi: Vec<f32>,
+    pub size: Vec<(i32, i32)>,
+    /// Upper edge of every page, counted from the top of the whole.
+    pub top: Vec<i32>,
+    pub height: i32,
+}
+
+impl Flow {
+    pub fn new(sizes: &[PageSize], rotate: u16, zoom: Zoom, area: (i32, i32), bar: i32) -> Self {
+        let mut flow = Flow { height: MARGIN, ..Flow::default() };
+        for &size in sizes {
+            let size = turned(size, rotate);
+            let dpi = dpi(zoom, size, area.0, area.1, bar);
+            let pixels = pixels(size, dpi);
+            flow.dpi.push(dpi);
+            flow.size.push(pixels);
+            flow.top.push(flow.height);
+            flow.height = flow.height.saturating_add(pixels.1 + GAP);
+        }
+        flow.height += MARGIN - GAP;
+        flow
+    }
+
+    /// The page at this height, or the nearest one.
+    pub fn page_at(&self, y: i32) -> usize {
+        self.top.partition_point(|&t| t <= y + GAP / 2).saturating_sub(1)
+    }
+
+    /// The pages with something between two heights.
+    pub fn pages(&self, from: i32, to: i32) -> std::ops::Range<usize> {
+        let first = self.page_at(from);
+        let first = if self.top[first] + self.size[first].1 <= from { first + 1 } else { first };
+        first..self.top.partition_point(|&t| t < to).max(first)
+    }
+}
+
 /// Turns a box on a page of `size` points clockwise with the page.
 pub fn turn_box(b: [f32; 4], size: PageSize, rotate: u16) -> [f32; 4] {
     let [x0, y0, x1, y1] = b;
@@ -100,6 +164,29 @@ mod tests {
         let poster = PageSize { w: 14400.0, h: 14400.0 };
         let (w, h) = pixels(poster, dpi(Zoom::Fixed(3.0), poster, 800, 600, 16));
         assert!((w * h) as f32 <= MAX_PIXELS * 1.01);
+    }
+
+    #[test]
+    fn parts_cover_the_page() {
+        for (h, heavy) in [(1, false), (1600, false), (1601, false), (2399, false), (5000, false), (1, true), (1128, true)] {
+            let all: Vec<_> = (0..parts(h, heavy)).map(|p| rows(h, p, heavy)).collect();
+            assert_eq!((all[0].0, all.last().unwrap().1), (0, h));
+            assert!(all.windows(2).all(|w| w[0].1 == w[1].0) && all.iter().all(|r| r.0 < r.1), "{all:?}");
+        }
+    }
+
+    #[test]
+    fn pages_flow_below_one_another() {
+        let flow = Flow::new(&[A4; 3], 0, Zoom::Fixed(1.0), (900, 600), 16);
+        let h = flow.size[0].1;
+        assert_eq!(flow.top, [MARGIN, MARGIN + h + GAP, MARGIN + 2 * (h + GAP)]);
+        assert_eq!(flow.height, flow.top[2] + h + MARGIN);
+        assert_eq!((flow.page_at(-5), flow.page_at(h / 2), flow.page_at(h + 100), flow.page_at(i32::MAX / 2)), (0, 0, 1, 2));
+        assert_eq!(flow.pages(0, 600), 0..1);
+        assert_eq!(flow.pages(h - 100, h + 500), 0..2);
+        // Only the space between two pages.
+        assert!(flow.pages(MARGIN + h, MARGIN + h + GAP).is_empty());
+        assert_eq!(flow.pages(flow.height - 600, flow.height), 2..3);
     }
 
     #[test]

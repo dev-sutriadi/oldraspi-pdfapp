@@ -4,6 +4,9 @@ mod engine;
 mod history;
 mod organize;
 mod icons;
+mod ink;
+mod pages;
+mod reader;
 mod recent;
 mod ruztpi;
 mod text;
@@ -17,18 +20,20 @@ use ruztpi_ui::State as _;
 use ruztpi_ui::draw;
 use draw::{Canvas, Fonts, Rect, DARK, FACE, LIGHT, LINE_H};
 use edit::Kind;
-use engine::{Bitmap, Error, PageSize};
+use engine::{Error, PageSize};
 use history::{History, Scratch};
 use organize::{After, Ask, Purpose};
 use ruztpi_dialog::{FileDialog, Outcome};
 use std::{
-    collections::HashMap,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
-    thread,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
-use view::{Zoom, BACKGROUND, MARGIN};
+use pages::{Drawn, FlowKey, Frame, Mark};
+use view::{Flow, Zoom, BACKGROUND, MARGIN};
 use worker::{Done, Job, Key, Report, Source, Worker};
 use x::{Res, Surface, X};
 use x11rb::{
@@ -43,9 +48,10 @@ const MAX_WIDTH: i32 = 820;
 const RESIZE_DELAY: Duration = Duration::from_millis(200);
 const REPEAT_DELAY: Duration = Duration::from_millis(400);
 const REPEAT_INTERVAL: Duration = Duration::from_millis(60);
-const TICK: Duration = Duration::from_millis(10);
-/// Wait between looks at the worker while it draws.
-const WORK_TICK: Duration = Duration::from_millis(25);
+/// Still time before pages are drawn while the scroll bar is dragged past many.
+const SETTLE_DELAY: Duration = Duration::from_millis(120);
+/// Still time before new annotations are written: the strokes of a word go together.
+const MARK_DELAY: Duration = Duration::from_millis(1500);
 const DOUBLE_CLICK: u32 = 400;
 /// Pixels per scroll bar arrow.
 const LINE: i32 = 32;
@@ -70,8 +76,18 @@ struct Doc {
     page: usize,
     rotate: u16,
     scroll: (i32, i32),
-    cache: Vec<(Key, Bitmap)>,
-    failed: Option<(Key, String)>,
+    cache: Vec<Drawn>,
+    failed: Vec<(Key, String)>,
+    /// Pages that take long to draw.
+    heavy: HashSet<usize>,
+    /// Different for every list of page sizes.
+    revision: u64,
+}
+
+/// A new number for `Doc::revision`.
+fn revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Doc {
@@ -84,27 +100,7 @@ impl Doc {
     }
 
     fn cached(&self, key: Key) -> bool {
-        self.cache.iter().any(|(k, _)| *k == key)
-    }
-
-    /// Adds a bitmap and drops those least likely to be wanted again.
-    fn store(&mut self, key: Key, bitmap: Bitmap, wanted: Key) {
-        self.cache.retain(|(k, _)| *k != key);
-        self.cache.push((key, bitmap));
-        // Most wanted first.
-        self.cache.sort_by_key(|(k, _)| {
-            (*k != wanted, (k.dpi, k.rotate) != (wanted.dpi, wanted.rotate), k.page.abs_diff(wanted.page))
-        });
-        let mut pixels = 0;
-        let mut keep = 0;
-        for (_, b) in &self.cache {
-            pixels += b.px.len();
-            if keep > 0 && pixels > CACHE_PIXELS {
-                break;
-            }
-            keep += 1;
-        }
-        self.cache.truncate(keep);
+        self.cache.iter().any(|d| d.key == key && !d.stale)
     }
 }
 
@@ -119,6 +115,7 @@ fn message(error: &Error) -> String {
             "mutool tidak ditemukan (Alpine: apk add mupdf-tools)",
             "mutool not found (Alpine: apk add mupdf-tools)",
         ).into(),
+        Error::Interrupted | Error::Heavy => tr("Dihentikan", "Called off").into(),
         Error::Failed(text) => text.clone(),
     }
 }
@@ -162,14 +159,26 @@ enum Grab {
     Bar { vertical: bool, part: Part, offset: i32 },
 }
 
-/// Numbers of the page as it should be on screen now.
+/// Numbers of the pages as they should be on screen now.
 struct Geometry {
+    /// Resolution of the current page.
     dpi: f32,
-    key: Key,
-    page: (i32, i32),
+    /// Size of all that can be scrolled.
+    all: (i32, i32),
+    /// Where the current page begins in that.
+    start: i32,
     view: (i32, i32),
     across: bool,
     down: bool,
+}
+
+/// What the menus, buttons and status bar depend on: state, status texts, window size, hint.
+type Frames = (State, [String; 4], (i32, i32), Option<&'static str>);
+
+/// Something that waits until new annotations are written.
+enum Later {
+    Run(Cmd),
+    Save(After),
 }
 
 struct App {
@@ -210,6 +219,27 @@ struct App {
     /// The picture the image tool places.
     picture: PathBuf,
     cross: bool,
+    flow: RefCell<(Option<FlowKey>, Flow)>,
+    frame: Option<Frame>,
+    /// The reader scrolls towards the beginning.
+    backwards: bool,
+    /// New annotations, shown by this program until they are in the document.
+    marks: Vec<Mark>,
+    marks_at: Option<Instant>,
+    later: Option<Later>,
+    /// The worker writes annotations; that needs no hourglass.
+    quiet: bool,
+    settle_at: Option<Instant>,
+    /// When to look whether a page takes too long.
+    look_at: Option<Instant>,
+    /// Something changed that has to be painted.
+    dirty: bool,
+    /// Only this part was painted since.
+    wet: Option<Rect>,
+    /// What the menus, buttons and status bar show; `None` after they were used.
+    shown: Option<Frames>,
+    /// The pointer was last over the pages.
+    over_pages: bool,
 }
 
 impl App {
@@ -222,9 +252,11 @@ impl App {
         );
         let main = x.window(size.0, size.1, "Ruztpi PDF", &icons::app_icon(), None)?;
         let chrome = Chrome::new(&chrome::LAYOUT, &mut fonts);
+        let scratch = Scratch::new();
+        let worker = Worker::start(scratch.dir.clone())?;
         let mut app = App {
             x, fonts, main, chrome,
-            worker: Worker::start(),
+            worker,
             doc: None,
             opening: None,
             loading: None,
@@ -243,7 +275,7 @@ impl App {
             busy: false,
             title: String::new(),
             running: true,
-            scratch: Scratch::new(),
+            scratch,
             pending: None,
             working: None,
             tool: None,
@@ -251,6 +283,19 @@ impl App {
             size: Cmd::Medium,
             picture: PathBuf::new(),
             cross: false,
+            flow: RefCell::default(),
+            frame: None,
+            backwards: false,
+            marks: Vec::new(),
+            marks_at: None,
+            later: None,
+            quiet: false,
+            settle_at: None,
+            look_at: None,
+            dirty: true,
+            wet: None,
+            shown: None,
+            over_pages: false,
         };
         if let Some(path) = argument {
             app.open(path);
@@ -289,6 +334,13 @@ impl App {
         self.tool = None;
         self.search = Search::default();
         self.grab = None;
+        self.marks.clear();
+        self.marks_at = None;
+        self.later = None;
+    }
+
+    fn modified(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.history.modified()) || !self.marks.is_empty()
     }
 
     fn state(&self) -> State {
@@ -303,9 +355,9 @@ impl App {
             actual: self.zoom == Zoom::Fixed(1.0),
             toolbar: self.toolbar,
             status: self.status,
-            undo: doc.is_some_and(|d| d.history.can_undo()),
+            undo: doc.is_some_and(|d| d.history.can_undo()) || !self.marks.is_empty(),
             redo: doc.is_some_and(|d| d.history.can_redo()),
-            modified: doc.is_some_and(|d| d.history.modified()),
+            modified: self.modified(),
             protected: doc.is_some_and(|d| !d.source.password.is_empty()),
             tool: self.tool.map(Cmd::Tool),
             color: self.color,
@@ -323,38 +375,18 @@ impl App {
         Rect::new(r.x + 2, r.y + 2, (r.w - 4).max(1), (r.h - 4).max(1))
     }
 
-    fn geometry(&self) -> Option<Geometry> {
-        let doc = self.doc.as_ref()?;
-        let area = self.area();
-        let size = doc.size(doc.page);
-        let bar = if self.fullscreen { 0 } else { BAR };
-        let dpi = view::dpi(self.zoom, size, area.w, area.h, bar);
-        let page = view::pixels(size, dpi);
-        let (w, h) = (page.0 + 2 * MARGIN, page.1 + 2 * MARGIN);
-        let across = bar > 0 && (w > area.w || (h > area.h && w > area.w - BAR));
-        let down = bar > 0 && (h > area.h || (across && h > area.h - BAR));
-        let view = (
-            (area.w - if down { BAR } else { 0 }).max(1),
-            (area.h - if across { BAR } else { 0 }).max(1),
-        );
-        let key = Key { page: doc.page, dpi: (dpi * 1000.0).round() as u32, rotate: doc.rotate };
-        Some(Geometry { dpi, key, page, view, across, down })
-    }
-
-    fn limits(g: &Geometry) -> (i32, i32) {
-        (view::max_scroll(g.page.0, g.view.0), view::max_scroll(g.page.1, g.view.1))
-    }
-
-    fn scroll_to(&mut self, x: i32, y: i32) {
-        let Some(g) = self.geometry() else { return };
-        let (mx, my) = Self::limits(&g);
-        if let Some(doc) = &mut self.doc {
-            doc.scroll = (x.clamp(0, mx), y.clamp(0, my));
+    /// Keeps the position within its limits after something else has changed.
+    fn stay(&mut self) {
+        if let Some((x, y)) = self.doc.as_ref().map(|d| d.scroll) {
+            self.clamp_to(x, y);
         }
     }
 
     fn pan(&mut self, dx: i32, dy: i32) {
         if let Some(&(x, y)) = self.doc.as_ref().map(|d| &d.scroll) {
+            if dy != 0 {
+                self.backwards = dy < 0;
+            }
             self.scroll_to(x + dx, y + dy);
         }
     }
@@ -366,20 +398,24 @@ impl App {
         if page == doc.page {
             return;
         }
+        self.backwards = page < doc.page;
         doc.page = page;
-        doc.failed = None;
+        doc.failed.clear();
         self.notice = None;
         self.grab = None;
         let x = doc.scroll.0;
-        self.scroll_to(x, if bottom { i32::MAX } else { 0 });
+        self.clamp_to(x, if bottom { i32::MAX / 2 } else { 0 });
     }
 
-    /// Scrolls down or up, turning the page at its end.
+    /// Scrolls down or up. When pages are shown one at a time, it turns them at their ends.
     fn advance(&mut self, dy: i32) {
+        if !self.single() {
+            return self.pan(0, dy);
+        }
         let (Some(g), Some(doc)) = (self.geometry(), &self.doc) else { return };
         let (page, last) = (doc.page, doc.sizes.len() - 1);
         let at = doc.scroll.1;
-        if dy > 0 && at >= Self::limits(&g).1 {
+        if dy > 0 && at >= g.all.1 - g.view.1 {
             if page < last {
                 self.go(page + 1, false);
             }
@@ -407,7 +443,7 @@ impl App {
         if let Some(doc) = &mut self.doc {
             doc.rotate = (doc.rotate + degrees) % 360;
             doc.scroll = (0, 0);
-            doc.failed = None;
+            doc.failed.clear();
         }
     }
 
@@ -651,7 +687,8 @@ impl App {
             };
         };
         let screenful = (g.view.1 - LINE).max(LINE);
-        let wide = Self::limits(&g).0 > 0;
+        let wide = g.all.0 > g.view.0;
+        let across = self.doc.as_ref().map_or(0, |d| d.scroll.0);
         match symbol {
             0xff51 if wide => self.pan(-2 * LINE, 0),
             0xff53 if wide => self.pan(2 * LINE, 0),
@@ -662,6 +699,8 @@ impl App {
             0xff55 | 0xff08 => self.advance(-screenful),
             0x20 if shift => self.advance(-screenful),
             0xff56 | 0x20 => self.advance(screenful),
+            0xff50 if !self.single() => self.scroll_to(across, i32::MIN / 2),
+            0xff57 if !self.single() => self.scroll_to(across, i32::MAX / 2),
             0xff50 => self.run(Cmd::First)?,
             0xff57 => self.run(Cmd::Last)?,
             0x2b | 0x3d => self.run(Cmd::ZoomIn)?,
@@ -723,15 +762,22 @@ impl App {
         let (x, y) = self.doc.as_ref()?.scroll;
         Some(if vertical {
             let rect = Rect::new(area.x + g.view.0, area.y, BAR, g.view.1);
-            ScrollBar { rect, vertical, total: g.page.1 + 2 * MARGIN, page: g.view.1, pos: y }
+            ScrollBar { rect, vertical, total: g.all.1, page: g.view.1, pos: g.start + y }
         } else {
             let rect = Rect::new(area.x, area.y + g.view.1, g.view.0, BAR);
-            ScrollBar { rect, vertical, total: g.page.0 + 2 * MARGIN, page: g.view.0, pos: x }
+            ScrollBar { rect, vertical, total: g.all.0, page: g.view.0, pos: x }
         })
     }
 
     fn scroll_bar_to(&mut self, vertical: bool, to: i32) {
+        let to = if vertical { to - self.geometry().map_or(0, |g| g.start) } else { to };
         if let Some(&(x, y)) = self.doc.as_ref().map(|d| &d.scroll) {
+            if vertical {
+                self.backwards = to < y;
+                if matches!(self.grab, Some(Grab::Bar { part: Part::Thumb, .. })) {
+                    self.settle_at = Some(Instant::now() + SETTLE_DELAY);
+                }
+            }
             if vertical { self.scroll_to(x, to) } else { self.scroll_to(to, y) }
         }
     }
@@ -770,7 +816,7 @@ impl App {
                 return Ok(());
             }
         }
-        if self.tool.is_some() && self.page_point(x, y, true).is_some() {
+        if self.tool.is_some() && self.area().contains(x, y) && self.focus(x, y) {
             self.grab = Some(Grab::Draw(vec![(x, y)]));
             return Ok(());
         }
@@ -785,8 +831,15 @@ impl App {
 
     fn motion(&mut self, x: i32, y: i32) {
         if let Some(Grab::Draw(path)) = &mut self.grab {
-            if path.len() < 4000 && path.last() != Some(&(x, y)) {
-                path.push((x, y));
+            let last = path.last().copied().unwrap_or((x, y));
+            if last == (x, y) || path.len() >= 20_000 {
+                return;
+            }
+            path.push((x, y));
+            if self.tool == Some(Kind::Ink) {
+                self.extend_stroke(last, (x, y));
+            } else {
+                self.dirty = true;
             }
             return;
         }
@@ -934,6 +987,12 @@ impl App {
             Event::ConfigureNotify(e) => e.window,
             Event::ClientMessage(e) if e.data.as_data32()[0] == self.x.a.WM_DELETE_WINDOW => e.window,
             Event::MappingNotify(_) => return self.x.load_keys(),
+            // Another window covered a part of what was to be moved.
+            Event::GraphicsExposure(e) if e.drawable == self.main.win => {
+                self.main.expose();
+                self.dirty = true;
+                return Ok(());
+            }
             // For example a window that vanished while a request was on its way.
             Event::Error(e) => {
                 eprintln!("rpdf: X11 {:?}", e.error_kind);
@@ -941,6 +1000,23 @@ impl App {
             }
             _ => return Ok(()),
         };
+        // Moving over the pages or drawing with the pen does not change the rest of the window.
+        if let (Event::MotionNotify(e), None) = (&event, &self.dialog) {
+            let (x, y) = (e.event_x.into(), e.event_y.into());
+            let over = self.area().contains(x, y) && self.chrome.open.is_none();
+            let idle = over && std::mem::replace(&mut self.over_pages, over) && self.grab.is_none();
+            self.over_pages = over;
+            if !idle && !matches!(self.grab, Some(Grab::Draw(_))) {
+                self.dirty = true;
+            }
+        } else {
+            self.dirty = true;
+        }
+        let wheel = matches!(&event, Event::ButtonPress(e) if (4..=7).contains(&e.detail));
+        let drag = matches!(event, Event::MotionNotify(_)) && self.grab.is_some();
+        if !wheel && !drag && !matches!(event, Event::Expose(_)) {
+            self.shown = None;
+        }
         if window != self.main.win {
             if self.dialog.as_ref().is_some_and(|d| d.0.win == window) {
                 return self.dialog_event(&event);
@@ -954,7 +1030,7 @@ impl App {
                 if (w, h) != (self.main.canvas.w, self.main.canvas.h) {
                     self.main.canvas = Canvas::new(w, h);
                     self.resize_at = Some(Instant::now() + RESIZE_DELAY);
-                    self.pan(0, 0);
+                    self.stay();
                 }
             }
             // The main window waits while a dialog is open.
@@ -978,6 +1054,7 @@ impl App {
     /// Takes in what the worker has finished.
     fn collect(&mut self) -> Res<()> {
         let Some(done) = self.worker.finished() else { return Ok(()) };
+        self.dirty = true;
         let current = self.doc.as_ref().map(|d| d.source.path.clone());
         match done {
             // Another document was asked for meanwhile.
@@ -990,7 +1067,8 @@ impl App {
                 self.doc = Some(Doc {
                     original: source.path.clone(),
                     history: History::new(source.path.clone(), source.password.clone()),
-                    source, sizes, page, rotate: 0, scroll: (0, 0), cache: Vec::new(), failed: None,
+                    source, sizes, page, rotate: 0, scroll: (0, 0), cache: Vec::new(),
+                    failed: Vec::new(), heavy: HashSet::new(), revision: revision(),
                 });
                 if page > 0 {
                     let resumed = tr("Dilanjutkan di halaman", "Resumed at page");
@@ -1028,16 +1106,22 @@ impl App {
                 }
             }
             Done::Render(source, key, result) => {
-                let wanted = self.geometry().map(|g| g.key);
-                let (Some(doc), Some(wanted)) = (&mut self.doc, wanted) else { return Ok(()) };
                 if current.as_ref() != Some(&source.path) {
                     return Ok(());
                 }
                 match result {
-                    Ok(bitmap) => doc.store(key, bitmap, wanted),
+                    Ok(bitmap) => self.store(key, bitmap),
+                    Err(Error::Interrupted) => {}
+                    Err(Error::Heavy) => {
+                        if let Some(doc) = &mut self.doc {
+                            doc.heavy.insert(key.page);
+                        }
+                    }
                     Err(error) => {
                         eprintln!("rpdf: page {}: {}", key.page + 1, message(&error));
-                        doc.failed = Some((key, message(&error)));
+                        if let Some(doc) = &mut self.doc {
+                            doc.failed.push((key, message(&error)));
+                        }
                     }
                 }
             }
@@ -1065,7 +1149,16 @@ impl App {
 
     /// Gives the idle worker the most urgent thing to do.
     fn pump(&mut self) {
+        self.look_at = None;
         if self.worker.busy {
+            // Something more urgent does not wait for a page that takes long.
+            let urgent = self.opening.is_some() || self.pending.is_some();
+            if urgent {
+                self.look_at = self.worker.call_off(|_| false);
+            } else if self.settle_at.is_none() && self.missing(false).is_some() {
+                let (pieces, now) = self.pieces();
+                self.look_at = self.worker.call_off(|key| pieces[..now].iter().any(|p| p.key == key));
+            }
             return;
         }
         if let Some(source) = self.opening.take() {
@@ -1079,14 +1172,14 @@ impl App {
             self.worker.send(job);
             return;
         }
-        if self.resize_at.is_some() || self.working.is_some() {
+        if self.resize_at.is_some() || self.settle_at.is_some() || self.working.is_some() {
             return;
         }
-        let (Some(g), Some(doc)) = (self.geometry(), &self.doc) else { return };
+        let missing = self.missing(false);
+        let Some(doc) = &self.doc else { return };
         let pages = doc.sizes.len();
-        let failed = |key: Key| doc.failed.as_ref().is_some_and(|f| f.0 == key);
-        if !doc.cached(g.key) && !failed(g.key) {
-            self.worker.send(Job::Render(doc.source.clone(), g.key));
+        if let Some(piece) = missing {
+            self.worker.send(Job::Render(doc.source.clone(), piece));
             return;
         }
         if let Some(seek) = &self.search.seek {
@@ -1103,18 +1196,8 @@ impl App {
             self.worker.send(Job::Text(doc.source.clone(), doc.page, 1));
             return;
         }
-        // Draw the next page ahead if both fit in the cache.
-        let next = doc.page + 1;
-        if next < pages && !self.fullscreen {
-            let area = self.area();
-            let size = doc.size(next);
-            let dpi = view::dpi(self.zoom, size, area.w, area.h, BAR);
-            let key = Key { page: next, dpi: (dpi * 1000.0).round() as u32, rotate: doc.rotate };
-            let (w, h) = view::pixels(size, dpi);
-            let both = (w * h) as usize + (g.page.0 * g.page.1) as usize;
-            if both <= CACHE_PIXELS && !doc.cached(key) {
-                self.worker.send(Job::Render(doc.source.clone(), key));
-            }
+        if let Some(piece) = self.missing(true) {
+            self.worker.send(Job::Render(doc.source.clone(), piece));
         }
     }
 
@@ -1122,15 +1205,14 @@ impl App {
     fn follow(&mut self) -> Res<()> {
         let title = self.doc.as_ref().map_or_else(
             || "Ruztpi PDF".to_string(),
-            |d| format!("{}{} - Ruztpi PDF", if d.history.modified() { "*" } else { "" }, d.name()),
+            |d| format!("{}{} - Ruztpi PDF", if self.modified() { "*" } else { "" }, d.name()),
         );
         if title != self.title {
             self.x.set_title(self.main.win, &title)?;
             self.title = title;
         }
-        let waiting = self.doc.as_ref().zip(self.geometry())
-            .is_some_and(|(d, g)| !d.cached(g.key) && d.failed.as_ref().is_none_or(|f| f.0 != g.key));
-        let busy = waiting || self.working.is_some() || self.loading.is_some() && self.dialog.is_none();
+        let waiting = self.missing(false).is_some();
+        let busy = waiting || self.working.is_some() && !self.quiet || self.loading.is_some() && self.dialog.is_none();
         let cross = self.tool.is_some();
         if (busy, cross) != (self.busy, self.cross) {
             self.x.set_pointer(self.main.win, busy, cross)?;
@@ -1144,49 +1226,28 @@ impl App {
         let state = self.state();
         let geometry = self.geometry();
         let bars = [self.scroll_bar(false), self.scroll_bar(true)];
-        let tool = self.tool;
-        let c = &mut self.main.canvas;
-        if !self.fullscreen {
-            c.field(Rect::new(area.x - 2, area.y - 2, area.w + 4, area.h + 4), FACE);
+        // Menus and buttons cost more than a page to paint, so they are left alone if possible.
+        let now = (state, self.status_texts(), (self.main.canvas.w, self.main.canvas.h), self.chrome.hint());
+        let frame = self.fullscreen || self.chrome.open.is_some() || self.shown.as_ref() != Some(&now);
+        if frame && !self.fullscreen {
+            self.main.canvas.field(Rect::new(area.x - 2, area.y - 2, area.w + 4, area.h + 4), FACE);
         }
-        c.fill(area, if self.fullscreen { DARK } else { BACKGROUND });
-        if let (Some(doc), Some(g)) = (&self.doc, &geometry) {
-            let view = Rect::new(area.x, area.y, g.view.0, g.view.1);
-            let left = view.x + view::origin(g.page.0, g.view.0, doc.scroll.0);
-            let top = view.y + view::origin(g.page.1, g.view.1, doc.scroll.1);
-            // While the wanted resolution is being drawn, an older one stands in.
-            let bitmap = doc.cache.iter().find(|(k, _)| *k == g.key).or_else(|| {
-                doc.cache.iter().find(|(k, _)| (k.page, k.rotate) == (g.key.page, g.key.rotate))
-            });
-            if let Some((key, bitmap)) = bitmap {
-                paste(c, view, left, top, bitmap);
-                let dpi = key.dpi as f32 / 1000.0;
-                for (i, &found) in self.search.found.get(&doc.page).into_iter().flatten().enumerate() {
-                    let b = view::turn_box(found, doc.sizes[doc.page], doc.rotate);
-                    let at = |v: f32| (v * dpi / 72.0).round() as i32;
-                    let r = Rect::new(left + at(b[0]), top + at(b[1]), at(b[2] - b[0]), at(b[3] - b[1]));
-                    let current = self.search.current == Some((doc.page, i));
-                    mark(c, view, r, if current { CURRENT_MATCH } else { MATCH });
-                }
-                if let (Some(kind), Some(Grab::Draw(path))) = (tool, &self.grab) {
-                    App::preview(kind, path, c, view);
-                }
-            } else if let Some((_, why)) = doc.failed.as_ref().filter(|f| f.0 == g.key) {
-                let title = tr("Halaman ini tidak dapat ditampilkan", "This page cannot be shown");
-                panel(c, &mut self.fonts, view, &format!("{title}\n{why}"));
-            } else {
-                paper(c, view, Rect::new(left, top, g.page.0, g.page.1));
-                let text = format!("{} {}...", tr("Memuat halaman", "Loading page"), doc.page + 1);
-                panel(c, &mut self.fonts, view, &text);
+        if self.doc.is_some() {
+            self.paint_pages();
+        } else {
+            let c = &mut self.main.canvas;
+            c.fill(area, if self.fullscreen { DARK } else { BACKGROUND });
+            if self.loading.is_some() {
+                panel(c, &mut self.fonts, area, tr("Membuka dokumen...", "Opening document..."));
+            } else if let Some(error) = &self.error {
+                panel(c, &mut self.fonts, area, error);
             }
-        } else if self.loading.is_some() {
-            panel(c, &mut self.fonts, area, tr("Membuka dokumen...", "Opening document..."));
-        } else if let Some(error) = &self.error {
-            panel(c, &mut self.fonts, area, error);
         }
         if self.fullscreen {
+            self.shown = None;
             return;
         }
+        let c = &mut self.main.canvas;
         for bar in bars.iter().flatten() {
             let pressed = match self.grab {
                 Some(Grab::Bar { vertical, part, .. }) if vertical == bar.vertical => Some(part),
@@ -1199,10 +1260,19 @@ impl App {
                 c.fill(Rect::new(area.x + g.view.0, area.y + g.view.1, BAR, BAR), FACE);
             }
         }
+        if frame {
+            self.chrome.draw(c, &mut self.fonts, &state, &now.1.each_ref().map(String::as_str));
+        }
+        // An open menu covers the pages and has to be painted over once it is gone.
+        self.shown = self.chrome.open.is_none().then_some(now);
+    }
+
+    fn status_texts(&self) -> [String; 4] {
+        let geometry = self.geometry();
         let mut status = [String::new(), String::new(), String::new(), String::new()];
-        status[0] = match (self.working.as_ref().or(self.notice.as_ref()), &self.doc) {
+        status[0] = match (self.working.as_ref().filter(|_| !self.quiet).or(self.notice.as_ref()), &self.doc) {
             (Some(notice), _) => notice.clone(),
-            (None, Some(doc)) if doc.history.modified() => format!("*{}", doc.name()),
+            (None, Some(doc)) if self.modified() => format!("*{}", doc.name()),
             (None, Some(doc)) => doc.name(),
             (None, None) => tr("Ctrl+O untuk membuka dokumen", "Ctrl+O opens a document").into(),
         };
@@ -1215,7 +1285,7 @@ impl App {
             status[2] = format!("{:.0}%", view::percent(g.dpi));
             status[3] = format!("{} / {}", doc.page + 1, doc.sizes.len());
         }
-        self.chrome.draw(c, &mut self.fonts, &state, &status.each_ref().map(String::as_str));
+        status
     }
 
     fn draw_dialog(&mut self) {
@@ -1253,7 +1323,14 @@ impl App {
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
         if due(self.resize_at) {
             self.resize_at = None;
-            self.pan(0, 0);
+            self.stay();
+            self.dirty = true;
+        }
+        if due(self.settle_at) {
+            self.settle_at = None;
+        }
+        if due(self.marks_at) {
+            self.write_marks();
         }
         if due(self.repeat_at) {
             let held = match (&mut self.dialog, self.grab.clone()) {
@@ -1266,12 +1343,10 @@ impl App {
                 }
                 _ => false,
             };
+            self.dirty = true;
             self.repeat_at = held.then(|| now + REPEAT_INTERVAL);
         }
-        [self.resize_at, self.repeat_at, self.worker.busy.then(|| now + WORK_TICK)]
-            .into_iter()
-            .flatten()
-            .min()
+        [self.resize_at, self.repeat_at, self.settle_at, self.marks_at, self.look_at].into_iter().flatten().min()
     }
 
     fn main_loop(&mut self) -> Res<()> {
@@ -1280,38 +1355,30 @@ impl App {
                 self.event(event)?;
             }
             self.collect()?;
-            let resizing = self.resize_at.is_some_and(|at| at > Instant::now());
-            if !resizing {
-                self.resize_at = None;
-            }
+            self.timers();
             self.pump();
             let wake = self.timers();
             self.follow()?;
-            self.draw();
-            self.x.present(&mut self.main)?;
-            self.draw_dialog();
-            if let Some((surface, _)) = &mut self.dialog {
-                self.x.present(surface)?;
+            if self.dirty {
+                self.draw();
+                self.shift()?;
+                self.x.present(&mut self.main)?;
+                self.draw_dialog();
+                if let Some((surface, _)) = &mut self.dialog {
+                    self.x.present(surface)?;
+                }
+                (self.dirty, self.wet) = (false, None);
+            } else if let Some(part) = self.wet.take() {
+                self.x.send(&mut self.main, part)?;
             }
             self.x.conn.flush()?;
             if !self.running {
                 break;
             }
-            match wake {
-                // Sleeps in the kernel until something happens: no CPU use while idle.
-                None => {
-                    let event = self.x.conn.wait_for_event()?;
-                    self.event(event)?;
-                }
-                Some(at) => {
-                    while Instant::now() < at {
-                        if let Some(event) = self.x.conn.poll_for_event()? {
-                            self.event(event)?;
-                            break;
-                        }
-                        thread::sleep(TICK.min(at.saturating_duration_since(Instant::now())));
-                    }
-                }
+            // Sleeps in the kernel until something happens: no CPU use while idle.
+            match self.x.conn.poll_for_event()? {
+                Some(event) => self.event(event)?,
+                None => self.x.wait(&self.worker.bell, wake),
             }
         }
         self.close_document();
@@ -1328,24 +1395,6 @@ fn typed(symbol: u32) -> String {
     })
 }
 
-/// Copies the part of the page that falls inside the view.
-fn paste(c: &mut Canvas, view: Rect, left: i32, top: i32, bitmap: &Bitmap) {
-    let (w, h) = (bitmap.w as i32, bitmap.h as i32);
-    let x0 = left.max(view.x).max(0);
-    let x1 = (left + w).min(view.x + view.w).min(c.w);
-    let y0 = top.max(view.y).max(0);
-    let y1 = (top + h).min(view.y + view.h).min(c.h);
-    if x0 >= x1 {
-        return;
-    }
-    for y in y0..y1 {
-        let from = ((y - top) * w + x0 - left) as usize;
-        let to = (y * c.w + x0) as usize;
-        let n = (x1 - x0) as usize;
-        c.px[to..to + n].copy_from_slice(&bitmap.px[from..from + n]);
-    }
-}
-
 /// Tints a box like a marker pen, so the black text stays readable.
 fn mark(c: &mut Canvas, view: Rect, r: Rect, color: u32) {
     for y in r.y.max(view.y).max(0)..(r.y + r.h).min(view.y + view.h).min(c.h) {
@@ -1355,15 +1404,6 @@ fn mark(c: &mut Canvas, view: Rect, r: Rect, color: u32) {
             *px = mix(16) | mix(8) | mix(0);
         }
     }
-}
-
-/// An empty white page.
-fn paper(c: &mut Canvas, view: Rect, page: Rect) {
-    let x0 = page.x.max(view.x);
-    let x1 = (page.x + page.w).min(view.x + view.w);
-    let y0 = page.y.max(view.y);
-    let y1 = (page.y + page.h).min(view.y + view.h);
-    c.fill(Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0)), LIGHT);
 }
 
 /// A raised box with a message in the middle of the workspace.
@@ -1394,40 +1434,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn bitmap(pixels: usize) -> Bitmap {
-        Bitmap { w: pixels, h: 1, px: vec![0; pixels] }
-    }
-
-    #[test]
-    fn cache_keeps_the_wanted_page_and_its_neighbours() {
-        let key = |page, dpi| Key { page, dpi, rotate: 0 };
-        let mut doc = Doc {
-            original: "/a.pdf".into(),
-            history: History::new("/a.pdf".into(), String::new()),
-            source: Source { path: "/a.pdf".into(), password: String::new() },
-            sizes: Vec::new(), page: 0, rotate: 0, scroll: (0, 0), cache: Vec::new(), failed: None,
-        };
-        let third = CACHE_PIXELS / 3;
-        for page in 0..4 {
-            doc.store(key(page, 96), bitmap(third), key(page, 96));
-        }
-        assert_eq!(doc.cache.iter().map(|c| c.0.page).collect::<Vec<_>>(), [3, 2, 1]);
-        // A page larger than the whole budget is still shown.
-        doc.store(key(3, 200), bitmap(CACHE_PIXELS * 2), key(3, 200));
-        assert_eq!(doc.cache.len(), 1);
-        assert!(doc.cached(key(3, 200)));
-    }
+    use engine::Bitmap;
 
     #[test]
     fn pasting_and_marking_stay_inside_the_view() {
         let mut c = Canvas::new(10, 10);
         let view = Rect::new(2, 2, 6, 6);
         let page = Bitmap { w: 20, h: 20, px: vec![0xffffff; 400] };
-        paste(&mut c, view, -5, -5, &page);
+        pages::paste(&mut c, view, -5, -5, &page);
         assert_eq!(c.px.iter().filter(|&&p| p == 0xffffff).count(), 36);
         mark(&mut c, view, Rect::new(0, 0, 100, 100), MATCH);
         assert_eq!(c.px.iter().filter(|&&p| p == MATCH).count(), 36);
-        paste(&mut c, view, 50, 50, &page);
+        pages::paste(&mut c, view, 50, 50, &page);
     }
 }

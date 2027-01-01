@@ -1,6 +1,6 @@
 [package]
 name = "rpdf"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Pembaca PDF ringan untuk Raspberry Pi 1 (X11, mesin MuPDF)"
@@ -12,6 +12,7 @@ ruztpi-bidi = { git = "https://github.com/dev-sutriadi/oldraspi-common", rev = "
 ruztpi-ui = { git = "https://github.com/dev-sutriadi/oldraspi-common", rev = "d0d90a7954cc5b1a009fb2c1098beb162682154d" }
 ruztpi-dialog = { git = "https://github.com/dev-sutriadi/oldraspi-common", rev = "d0d90a7954cc5b1a009fb2c1098beb162682154d" }
 ruztpi-icons = { git = "https://github.com/dev-sutriadi/oldraspi-common", rev = "d0d90a7954cc5b1a009fb2c1098beb162682154d" }
+rustix = { version = "1", default-features = false, features = ["std", "event", "process"] }
 x11rb = { version = "0.13", default-features = false, features = ["xkb"] }
 
 [profile.release]

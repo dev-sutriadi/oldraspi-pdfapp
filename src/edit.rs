@@ -6,7 +6,7 @@ use std::{
     fmt::Write as _,
     fs,
     io::Write as _,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -74,7 +74,8 @@ pub enum Op {
     Arrange { pages: Vec<usize> },
     Blank { at: usize },
     Insert { at: usize, files: Vec<PathBuf> },
-    Annotate { page: usize, annotation: Annotation },
+    /// Annotations, each with its page.
+    Annotate(Vec<(usize, Annotation)>),
     Clear { page: usize },
     /// Only writes the document again, to change its password or to shrink it.
     Rewrite,
@@ -130,7 +131,7 @@ pub fn parse_pages(text: &str, count: usize) -> Option<Vec<usize>> {
     (!pages.is_empty()).then_some(pages)
 }
 
-fn string(out: &mut String, text: &str) {
+pub(crate) fn string(out: &mut String, text: &str) {
     out.push('"');
     for c in text.chars() {
         match c {
@@ -152,7 +153,7 @@ fn numbers<T: std::fmt::Display>(values: impl IntoIterator<Item = T>) -> String 
     format!("[{}]", list.join(","))
 }
 
-fn path_text(path: &Path) -> Result<&str, Error> {
+pub(crate) fn path_text(path: &Path) -> Result<&str, Error> {
     path.to_str().ok_or_else(|| Error::Failed(format!("name is not UTF-8: {}", path.display())))
 }
 
@@ -186,17 +187,22 @@ fn job(input: &Path, password: &str, output: &Path, op: &Op, save: &Save) -> Res
             }
             out.push(']');
         }
-        Op::Annotate { page, annotation: a } => {
-            let points: Vec<String> = a.points.iter().map(numbers).collect();
-            let _ = write!(out, ",\"op\":\"annotate\",\"page\":{page},\"annotation\":{{\"kind\":\"{}\",\
-                \"rect\":{},\"points\":[{}],\"size\":{},\"color\":{},\"text\":",
-                a.kind.name(), numbers(a.rect), points.join(","), a.size, numbers(a.color));
-            string(&mut out, &a.text);
-            out.push_str(",\"art\":");
-            string(&mut out, &a.art);
-            out.push_str(",\"path\":");
-            string(&mut out, path_text(&a.path)?);
-            out.push('}');
+        Op::Annotate(items) => {
+            out.push_str(",\"op\":\"annotate\",\"items\":[");
+            for (i, (page, a)) in items.iter().enumerate() {
+                let points: Vec<String> = a.points.iter().map(numbers).collect();
+                let _ = write!(out, "{}{{\"page\":{page},\"kind\":\"{}\",\
+                    \"rect\":{},\"points\":[{}],\"size\":{},\"color\":{},\"text\":",
+                    if i > 0 { "," } else { "" },
+                    a.kind.name(), numbers(a.rect), points.join(","), a.size, numbers(a.color));
+                string(&mut out, &a.text);
+                out.push_str(",\"art\":");
+                string(&mut out, &a.art);
+                out.push_str(",\"path\":");
+                string(&mut out, path_text(&a.path)?);
+                out.push('}');
+            }
+            out.push(']');
         }
         Op::Clear { page } => {
             let _ = write!(out, ",\"op\":\"clear\",\"page\":{page}");
@@ -244,7 +250,21 @@ fn script(scratch: &Path, job: &str) -> Result<Vec<u8>, Error> {
 
 /// Writes `output` as `input` with the change applied.
 pub fn apply(scratch: &Path, input: &Path, password: &str, output: &Path, op: &Op, save: &Save) -> Result<(), Error> {
-    script(scratch, &job(input, password, output, op, save)?).map(drop)
+    let failed = |e: std::io::Error| Error::Failed(e.to_string());
+    if !matches!(op, Op::Annotate(_)) {
+        return script(scratch, &job(input, password, output, op, save)?).map(drop);
+    }
+    // Annotations are added to the end of a copy, which spares writing a large document
+    // anew. A damaged one cannot be continued; the script then leaves a complete new file.
+    fs::copy(input, output).map_err(failed)?;
+    fs::set_permissions(output, fs::Permissions::from_mode(0o600)).map_err(failed)?;
+    script(scratch, &job(output, password, output, op, save)?)?;
+    let mut whole = output.as_os_str().to_owned();
+    whole.push(".new");
+    match fs::rename(whole, output) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(failed(e)),
+        _ => Ok(()),
+    }
 }
 
 /// What the notes and marks of a page say.
@@ -287,13 +307,12 @@ mod tests {
 
     #[test]
     fn job_escapes_text() {
-        let op = Op::Annotate {
-            page: 1,
-            annotation: Annotation {
+        let op = Op::Annotate(vec![
+            (1, Annotation {
                 kind: Kind::Text, rect: [1.0, 2.0, 3.0, 4.0], points: vec![[5.0, 6.0]],
                 text: "a\"b\\c\nd".into(), path: PathBuf::new(), size: 12.0, color: [0.0, 0.0, 1.0], art: String::new(),
-            },
-        };
+            }),
+        ]);
         let job = job(Path::new("/a \"b\".pdf"), "p\"w", Path::new("/o.pdf"), &op, &Save::Keep).unwrap();
         assert!(job.contains(r#""input":"/a \"b\".pdf""#), "{job}");
         assert!(job.contains(r#""password":"p\"w""#));

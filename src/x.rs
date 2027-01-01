@@ -1,6 +1,8 @@
 //! Windows, properties and pixel output over the X11 connection.
 
 use crate::draw::{Canvas, Rect, FACE};
+use rustix::event::{poll, PollFd, PollFlags};
+use std::{os::unix::net::UnixStream, time::Instant};
 use x11rb::{
     connection::{Connection, RequestConnection},
     properties::{WmSizeHints, WmSizeHintsSpecification},
@@ -69,6 +71,18 @@ impl OutputFormat {
 
     fn convert_row(&self, src: &[u32], out: &mut Vec<u8>) {
         let start = out.len();
+        // The two formats nearly every screen has.
+        if !self.msb_first && self.bpp == 16 && self.masks == [0xf800, 0x07e0, 0x001f] {
+            out.extend(src.iter().flat_map(|&c| {
+                ((c >> 8 & 0xf800 | c >> 5 & 0x07e0 | c >> 3 & 0x001f) as u16).to_le_bytes()
+            }));
+            out.resize(start + self.row_bytes(src.len()), 0);
+            return;
+        }
+        if !self.msb_first && self.bpp == 32 && self.masks == [0xff0000, 0xff00, 0xff] {
+            out.extend(src.iter().flat_map(|&c| c.to_le_bytes()));
+            return;
+        }
         let bytes = (self.bpp as usize / 8).clamp(1, 4);
         for &rgb in src {
             let value = self.pixel(rgb);
@@ -94,7 +108,43 @@ impl Surface {
     pub fn expose(&mut self) {
         self.shown = None;
     }
+
+    /// The parts of the drawing that the server does not show yet.
+    fn damage(&self) -> Vec<Rect> {
+        let c = &self.canvas;
+        let Some(old) = self.shown.as_ref().filter(|o| (o.w, o.h) == (c.w, c.h)) else {
+            return vec![Rect::new(0, 0, c.w, c.h)];
+        };
+        let w = c.w as usize;
+        let mut found: Vec<Rect> = Vec::new();
+        for (i, (a, b)) in c.px.chunks(w * BLOCK).zip(old.px.chunks(w * BLOCK)).enumerate() {
+            let (mut x0, mut x1, mut y0, mut y1) = (w, 0, 0, 0);
+            for (y, (a, b)) in a.chunks_exact(w).zip(b.chunks_exact(w)).enumerate() {
+                if a == b {
+                    continue;
+                }
+                x0 = a[..x0].iter().zip(b).position(|(a, b)| a != b).unwrap_or(x0);
+                x1 = (x1..w).rev().find(|&x| a[x] != b[x]).map_or(x1, |x| x + 1);
+                if y1 == 0 {
+                    y0 = y;
+                }
+                y1 = y + 1;
+            }
+            if y1 == 0 {
+                continue;
+            }
+            let r = Rect::new(x0 as i32, (i * BLOCK + y0) as i32, (x1 - x0) as i32, (y1 - y0) as i32);
+            match found.last_mut() {
+                Some(l) if (l.x, l.w, l.y + l.h) == (r.x, r.w, r.y) => l.h += r.h,
+                _ => found.push(r),
+            }
+        }
+        found
+    }
 }
+
+/// Rows looked at together when searching for changes.
+const BLOCK: usize = 16;
 
 pub struct X {
     pub conn: RustConnection,
@@ -102,6 +152,8 @@ pub struct X {
     pub screen: (i32, i32),
     pub a: Atoms,
     gc: Gcontext,
+    /// Reports parts that could not be copied because another window covered them.
+    copy_gc: Gcontext,
     format: OutputFormat,
     max_request: usize,
     busy: Cursor,
@@ -123,6 +175,8 @@ impl X {
         let a = Atoms::new(&conn)?.reply()?;
         let gc = conn.generate_id()?;
         conn.create_gc(gc, root, &CreateGCAux::new().graphics_exposures(0))?;
+        let copy_gc = conn.generate_id()?;
+        conn.create_gc(copy_gc, root, &CreateGCAux::new().graphics_exposures(1))?;
         // The hourglass or watch of the standard cursor font.
         let (font, busy) = (conn.generate_id()?, conn.generate_id()?);
         conn.open_font(font, b"cursor")?;
@@ -132,7 +186,7 @@ impl X {
         conn.close_font(font)?;
         let max_request = conn.maximum_request_bytes().min(1 << 18);
         let mut x = X {
-            conn, root, screen: size, a, gc, format, max_request, busy, cross, first_key: 0, keys: Vec::new(), second: Vec::new(),
+            conn, root, screen: size, a, gc, copy_gc, format, max_request, busy, cross, first_key: 0, keys: Vec::new(), second: Vec::new(),
         };
         // Without this the server leaves the number of the keyboard layout out of key events.
         let _ = x11rb::protocol::xkb::ConnectionExt::xkb_use_extension(&x.conn, 1, 0)?.reply();
@@ -254,14 +308,44 @@ impl X {
         Ok(())
     }
 
-    /// Sends the part of the drawing that the server does not show yet.
+    /// Lets the server move what it shows inside `r` by (`dx`, `dy`), so that only the rest has
+    /// to be sent. The drawing itself is not changed.
+    pub fn shift(&self, s: &mut Surface, r: Rect, dx: i32, dy: i32) -> Res<()> {
+        let Some(shown) = &mut s.shown else { return Ok(()) };
+        let (w, h) = (r.w - dx.abs(), r.h - dy.abs());
+        if (dx, dy) == (0, 0) || w <= 0 || h <= 0 || (shown.w, shown.h) != (s.canvas.w, s.canvas.h) {
+            return Ok(());
+        }
+        let (from, to) = ((r.x + (-dx).max(0), r.y + (-dy).max(0)), (r.x + dx.max(0), r.y + dy.max(0)));
+        self.conn.copy_area(
+            s.win, s.win, self.copy_gc, from.0 as i16, from.1 as i16, to.0 as i16, to.1 as i16, w as u16, h as u16,
+        )?;
+        for i in 0..h {
+            let row = if dy > 0 { h - 1 - i } else { i };
+            let at = |p: (i32, i32)| ((p.1 + row) * shown.w + p.0) as usize;
+            shown.px.copy_within(at(from)..at(from) + w as usize, at(to));
+        }
+        Ok(())
+    }
+
+    /// Sends the parts of the drawing that the server does not show yet.
     pub fn present(&self, s: &mut Surface) -> Res<()> {
-        let all = Rect::new(0, 0, s.canvas.w, s.canvas.h);
-        let changed = match &s.shown {
-            Some(old) => s.canvas.changed(old),
-            None => Some(all),
-        };
-        let Some(r) = changed else { return Ok(()) };
+        let damage = s.damage();
+        if !s.shown.as_ref().is_some_and(|o| (o.w, o.h) == (s.canvas.w, s.canvas.h)) {
+            s.shown = Some(Canvas::new(s.canvas.w, s.canvas.h));
+        }
+        for r in damage {
+            self.send(s, r)?;
+        }
+        Ok(())
+    }
+
+    /// Sends one part of the drawing.
+    pub fn send(&self, s: &mut Surface, r: Rect) -> Res<()> {
+        let x0 = r.x.max(0);
+        let y0 = r.y.max(0);
+        let r = Rect::new(x0, y0, (r.x + r.w).min(s.canvas.w) - x0, (r.y + r.h).min(s.canvas.h) - y0);
+        let Some(shown) = s.shown.as_mut().filter(|_| r.w > 0 && r.h > 0) else { return Ok(()) };
         let row_bytes = self.format.row_bytes(r.w as usize);
         let max_rows = ((self.max_request - 64) / row_bytes).max(1) as i32;
         let mut data = Vec::with_capacity(row_bytes * max_rows.min(r.h) as usize);
@@ -271,7 +355,9 @@ impl X {
             data.clear();
             for j in y..y + rows {
                 let i = (j * s.canvas.w + r.x) as usize;
-                self.format.convert_row(&s.canvas.px[i..i + r.w as usize], &mut data);
+                let row = &s.canvas.px[i..i + r.w as usize];
+                self.format.convert_row(row, &mut data);
+                shown.px[i..i + r.w as usize].copy_from_slice(row);
             }
             self.conn.put_image(
                 ImageFormat::Z_PIXMAP, s.win, self.gc, r.w as u16, rows as u16,
@@ -279,9 +365,16 @@ impl X {
             )?;
             y += rows;
         }
-        self.conn.flush()?;
-        s.shown = Some(s.canvas.clone());
         Ok(())
+    }
+
+    /// Sleeps until the server, `bell` or the clock has something.
+    pub fn wait(&self, bell: &UnixStream, until: Option<Instant>) {
+        let stream = self.conn.stream();
+        let mut fds = [PollFd::new(stream, PollFlags::IN), PollFd::new(bell, PollFlags::IN)];
+        let left = until.map(|at| at.saturating_duration_since(Instant::now()));
+        // An interrupted wait only means one more look around.
+        let _ = poll(&mut fds, left.and_then(|d| d.try_into().ok()).as_ref());
     }
 }
 
@@ -292,6 +385,18 @@ pub const MIN_H: i32 = 340;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_changed_blocks_are_sent() {
+        let mut s = Surface { win: 0, canvas: Canvas::new(100, 64), shown: Some(Canvas::new(100, 64)) };
+        assert!(s.damage().is_empty());
+        // Something narrow over the whole height and a strip at the bottom.
+        s.canvas.fill(Rect::new(90, 0, 5, 64), 0);
+        s.canvas.fill(Rect::new(0, 50, 100, 14), 0);
+        assert_eq!(s.damage(), [Rect::new(90, 0, 5, 48), Rect::new(0, 48, 100, 16)]);
+        s.expose();
+        assert_eq!(s.damage(), [Rect::new(0, 0, 100, 64)]);
+    }
 
     #[test]
     fn packs_16_bit_rows_with_padding() {

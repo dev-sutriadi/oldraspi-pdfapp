@@ -151,7 +151,7 @@ if (job.op === "rotate") {
         }
     });
 } else if (job.op === "annotate") {
-    annotate(job.page, job.annotation);
+    job.items.forEach(function (a) { annotate(a.page, a); });
 } else if (job.op === "clear") {
     var page = doc.loadPage(job.page);
     page.getAnnotations().forEach(function (a) { page.deleteAnnotation(a); });
@@ -164,4 +164,10 @@ if (job.op === "rotate") {
     });
 }
 
-if (job.op !== "notes") doc.save(job.output, job.save);
+if (job.op === "annotate") {
+    // The input is the output here, a copy of the document.
+    if (doc.canBeSavedIncrementally()) doc.save(job.output, "incremental");
+    else doc.save(job.output + ".new", job.save);
+} else if (job.op !== "notes") {
+    doc.save(job.output, job.save);
+}

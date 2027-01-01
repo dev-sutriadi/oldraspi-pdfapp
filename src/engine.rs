@@ -2,8 +2,7 @@
 //! Knows nothing about X11.
 
 use std::{
-    ffi::OsStr,
-    io::{ErrorKind, Read},
+    io::ErrorKind,
     path::Path,
     process::{Command, Stdio},
 };
@@ -14,6 +13,10 @@ pub enum Error {
     Password,
     /// `mutool` is not installed.
     Missing,
+    /// The work was called off because something else became more urgent.
+    Interrupted,
+    /// The page has so much on it that it should be drawn in small parts.
+    Heavy,
     Failed(String),
 }
 
@@ -71,16 +74,6 @@ fn reason(message: &str) -> Option<&str> {
     Some(line.strip_prefix("Error: ").unwrap_or(line))
 }
 
-pub fn page_sizes(path: &Path, password: &str) -> Result<Vec<PageSize>, Error> {
-    let mut command = mutool("pages", password);
-    command.arg(path).arg("1-N");
-    let sizes = parse_pages(&String::from_utf8_lossy(&run(command)?));
-    if sizes.is_empty() {
-        return Err(Error::Failed("no pages".into()));
-    }
-    Ok(sizes)
-}
-
 /// Value of an XML attribute inside one tag.
 fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let mut rest = tag;
@@ -94,84 +87,6 @@ fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
             }
         }
     }
-}
-
-/// Left, bottom, right, top of a `MediaBox` or `CropBox` tag.
-fn pdf_box(tag: &str) -> Option<[f32; 4]> {
-    let v = |name| attribute(tag, name)?.parse::<f32>().ok().filter(|v| v.is_finite());
-    let (l, b, r, t) = (v("l")?, v("b")?, v("r")?, v("t")?);
-    Some([l.min(r), b.min(t), l.max(r), b.max(t)])
-}
-
-fn parse_pages(text: &str) -> Vec<PageSize> {
-    let mut sizes = Vec::new();
-    for page in text.split("<page ").skip(1) {
-        let (mut media, mut crop, mut rotate) = (None, None, 0);
-        for tag in page.split('<') {
-            if tag.starts_with("MediaBox ") {
-                media = pdf_box(tag);
-            } else if tag.starts_with("CropBox ") {
-                crop = pdf_box(tag);
-            } else if tag.starts_with("Rotate ") {
-                rotate = attribute(tag, "v").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
-            }
-        }
-        // MuPDF falls back to US Letter for a missing or empty box.
-        let media = media.unwrap_or([0.0, 0.0, 612.0, 792.0]);
-        let c = crop.unwrap_or(media);
-        let mut w = c[2].min(media[2]) - c[0].max(media[0]);
-        let mut h = c[3].min(media[3]) - c[1].max(media[1]);
-        if w < 1.0 || h < 1.0 {
-            (w, h) = (612.0, 792.0);
-        }
-        if rotate.rem_euclid(180) == 90 {
-            (w, h) = (h, w);
-        }
-        sizes.push(PageSize { w, h });
-    }
-    sizes
-}
-
-/// Draws one page (counted from 0) at `dpi`, turned clockwise by `rotate` degrees.
-pub fn render(path: &Path, password: &str, page: usize, dpi: f32, rotate: u16) -> Result<Bitmap, Error> {
-    let mut command = mutool("draw", password);
-    command.args(["-q", "-F", "ppm", "-c", "rgb", "-o", "-"]);
-    command.args(["-r", &format!("{dpi:.3}"), "-R", &rotate.to_string()]);
-    command.arg(path).arg(OsStr::new(&(page + 1).to_string()));
-    parse_ppm(run(command)?.as_slice()).ok_or_else(|| Error::Failed("bad image from mutool".into()))
-}
-
-fn parse_ppm(mut input: &[u8]) -> Option<Bitmap> {
-    let mut word = || {
-        let mut out = String::new();
-        let mut byte = [0];
-        let mut comment = false;
-        while input.read(&mut byte).ok()? == 1 {
-            match byte[0] {
-                b'\n' if comment => comment = false,
-                _ if comment => {}
-                b'#' => comment = true,
-                c if c.is_ascii_whitespace() && !out.is_empty() => return Some(out),
-                c if c.is_ascii_whitespace() => {}
-                c => out.push(c as char),
-            }
-        }
-        None
-    };
-    if word()? != "P6" {
-        return None;
-    }
-    let w: usize = word()?.parse().ok()?;
-    let h: usize = word()?.parse().ok()?;
-    if word()? != "255" {
-        return None;
-    }
-    let data = input.get(..w.checked_mul(h)?.checked_mul(3)?)?;
-    let px = data
-        .chunks_exact(3)
-        .map(|p| u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]))
-        .collect();
-    Some(Bitmap { w, h, px })
 }
 
 /// Text of the pages `first..first + count` (counted from 0), one list of lines per page.
@@ -263,24 +178,6 @@ mod tests {
     fn script_errors_give_their_message() {
         assert_eq!(reason("Error: needs-password\n\tat [string]:135\n"), Some("needs-password"));
         assert_eq!(reason("warning: x\nargument error: bad\n"), Some("argument error: bad"));
-    }
-
-    #[test]
-    fn page_sizes_follow_crop_box_and_rotation() {
-        let text = "a.pdf:\n<page pagenum=\"1\">\n<MediaBox l=\"0\" b=\"0\" r=\"600\" t=\"400\" />\n\
-            <Rotate v=\"90\" />\n</page>\n<page pagenum=\"2\">\n<MediaBox l=\"0\" b=\"0\" r=\"400\" t=\"600\" />\n\
-            <CropBox l=\"50\" b=\"50\" r=\"350\" t=\"550\" />\n<Rotate v=\"0\" />\n</page>\n\
-            <page pagenum=\"3\">\n</page>\n";
-        let sizes: Vec<_> = parse_pages(text).iter().map(|s| (s.w, s.h)).collect();
-        assert_eq!(sizes, [(400.0, 600.0), (300.0, 500.0), (612.0, 792.0)]);
-    }
-
-    #[test]
-    fn reads_ppm() {
-        let bitmap = parse_ppm(b"P6\n# c\n2 1\n255\n\x01\x02\x03\x0a\x20\xff").unwrap();
-        assert_eq!((bitmap.w, bitmap.h, bitmap.px), (2, 1, vec![0x010203, 0x0a20ff]));
-        assert!(parse_ppm(b"P6\n2 2\n255\n\x00").is_none());
-        assert!(parse_ppm(b"").is_none());
     }
 
     #[test]

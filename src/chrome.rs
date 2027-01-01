@@ -22,7 +22,7 @@ pub enum Cmd {
 }
 
 /// What the commands need to know to look enabled or checked.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct State {
     pub document: bool,
     pub first: bool,
@@ -261,7 +261,7 @@ pub static LAYOUT: ruztpi_ui::Layout<Cmd> = ruztpi_ui::Layout {
     icon: icons::tool,
     color: icons::color,
     hint,
-    fields: &[96, 52, 72],
+    fields: &[96, 52, 90],
 };
 
 #[cfg(test)]
